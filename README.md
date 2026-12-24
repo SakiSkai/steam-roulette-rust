@@ -47,7 +47,44 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 
 ## Releases
 
-Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes it as a release — no installer, just download and run. Releases are **not version-numbered**: each one is identified by its workflow run number (release tag `build-<N>`, exe Windows version resource `0.1.0.<N>`, artifact file `SteamRouletteRust_<version>.exe`), so every push gets exactly one release and version numbers can never drift or collide. The Cargo.toml package version stays at the plain base (`0.1.0`); bump the first three components by hand to start a new series.
+Versioning is real semantic versioning, and `Cargo.toml` is the **single source of truth**:
+
+- `release-please` reads the Conventional Commits on `main`, keeps a release PR up to date, and when that PR is merged it bumps `Cargo.toml` + `Cargo.lock`, writes `CHANGELOG.md`, updates `.release-please-manifest.json` and cuts a `vMAJOR.MINOR.PATCH` tag.
+- The same workflow run builds the Windows executable **from that tag**, stamps the exe version resource from `CARGO_PKG_VERSION`, publishes `SteamRouletteRust_<version>.exe` plus a `.sha256` checksum file, and attaches a build-provenance attestation.
+- Every push to `main` also runs the [CI](.github/workflows/ci.yml) channel: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and an optimized dev artifact (`SteamRouletteRust_<version>-dev-<sha7>.exe`) kept for 14 days. Dev builds are never published as releases.
+
+The workflows fail the build if the git tag, the `Cargo.toml` version and the exe's Windows `FileVersion` ever disagree, so a mismatched release cannot be published. See [RELEASING.md](RELEASING.md) for the full pipeline.
+
+## Download and verify
+
+Grab `SteamRouletteRust_<version>.exe` from the [latest release](https://github.com/SakiSkai/steam-roulette-rust/releases/latest) — no installer, no runtime, no DLLs to place next to it.
+
+Verify a download matches the published checksum:
+
+```powershell
+# PowerShell 7+ — replace $v with the release version, e.g. "0.1.0"
+$v = '0.1.0'
+$name = "SteamRouletteRust_$v.exe"
+$base = "https://github.com/SakiSkai/steam-roulette-rust/releases/download/v$v"
+Invoke-RestMethod "$base/$name.sha256" -OutFile "$name.sha256"
+$expected = (Get-Content "$name.sha256" -Raw).Trim().Split(' ')[0]
+$actual   = (Get-FileHash ".\$name" -Algorithm SHA256).Hash.ToLower()
+if ($actual -eq $expected) { "OK  $actual" } else { throw "MISMATCH: got $actual, expected $expected" }
+```
+
+Verify the build provenance attestation (requires the GitHub CLI):
+
+```powershell
+# Releases cut by release-please are built by release-please.yml; tags pushed by a
+# human are built by release.yml. Check whichever one produced your artifact.
+gh attestation verify ".\SteamRouletteRust_$v.exe" -R SakiSkai/steam-roulette-rust --signer-workflow SakiSkai/steam-roulette-rust/.github/workflows/release-please.yml
+```
+
+## Contributing
+
+1. Fork, branch, and keep commits Conventional (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, `ci:`). `feat`/`fix`/`perf` commits are what drive the version bump — `feat:` → minor, `fix:`/`perf:` → patch, `feat!:`/`BREAKING CHANGE:` → major.
+2. Before opening a PR: `cargo fmt --all`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`.
+3. CI must be green. The dev artifact from your run is attached to the workflow run for 14 days if you want to test it.
 
 ## License
 
