@@ -567,6 +567,7 @@ fn tags_for(excluded: &HashSet<i64>, recent: &VecDeque<i64>, app_id: i64) -> Str
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 700.0])
             .with_min_inner_size([640.0, 480.0])
