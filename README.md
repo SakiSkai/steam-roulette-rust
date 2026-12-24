@@ -7,9 +7,9 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 ## Features
 
 - **Auto-scan on launch** — finds Steam installations via the Windows registry and enumerates owned apps from `appmanifest_*.acf` files in every library.
-- **Roulette wheel spin** — click the large prize wheel in the centre: it spins for 2 seconds with a decelerating ease-out and highlights the winning segment under the top pointer.
+- **Roulette wheel spin** — a compact casino-style roulette wheel sits centre-stage over a dimmed backdrop of the game's cover art: click the wheel (or the SPIN button) to spin it for 2 seconds with a decelerating ease-out; the winning pocket lights up under the top pointer.
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
-- **Launch button** — the spin never launches a game by itself: once the wheel stops, the greyed-out LAUNCH button at the wheel's bottom-right lights up; clicking it starts the selected game via `steam://run/<appid>`.
+- **Launch button** — the spin never launches a game by itself: once the wheel stops, the greyed-out button at the bottom-right arms as LAUNCH; clicking it starts the selected game via `steam://run/<appid>`.
 - **Selection memory** — the last game selected before closing is remembered and re-highlighted on the next launch.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
