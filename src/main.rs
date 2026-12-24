@@ -246,6 +246,13 @@ impl RsgApp {
         self.token_active = false;
     }
 
+    /// Keeps the game list alphabetical (case-insensitive), matching the C#
+    /// OrdinalIgnoreCase sort. Called after any bulk name change so entries
+    /// never sit at a stale placeholder position.
+    fn sort_games(&mut self) {
+        self.games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
     fn rescan(&mut self) {
         self.busy = true;
         self.status = "Scanning for Steam libraries...".into();
@@ -256,10 +263,7 @@ impl RsgApp {
             }
             engine::EngineStatus::Ready => {
                 self.library_paths = result.library_paths;
-                // C# sorts by name (OrdinalIgnoreCase) before display.
-                let mut games = result.games;
-                games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                self.games = games;
+                self.games = result.games;
                 // Startup name override: prefer stored official names where the
                 // manifest produced a placeholder.
                 for g in &mut self.games {
@@ -269,6 +273,10 @@ impl RsgApp {
                         }
                     }
                 }
+                // Name overrides may have changed alphabetical positions; sort
+                // AFTER them so the list is truly alphabetical (this was the
+                // "Black Mesa missing from the list" bug).
+                self.sort_games();
                 self.spawn_name_backfill();
                 self.picked_sel = None;
                 self.all_sel = None;
@@ -351,6 +359,11 @@ impl RsgApp {
             }
             self.store.save_name(id, &name);
             self.name_cache.insert(id, name);
+        }
+        if got {
+            // Backfilled official names change alphabetical position; re-sort
+            // so the lists stay ordered as names resolve.
+            self.sort_games();
         }
         if finished {
             self.names_backfill = None;
