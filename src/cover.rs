@@ -61,8 +61,9 @@ pub fn fetch_app_name(app_id: i64) -> Option<String> {
 }
 
 /// Fetches a compact row logo for an app: the store header downscaled to
-/// ICON_H pixels tall and re-encoded as a small JPEG. Best-effort.
-pub fn fetch_icon_bytes(app_id: i64) -> Option<Vec<u8>> {
+/// ICON_H pixels tall. Returns (jpeg bytes for the DB cache, RGBA pixels,
+/// width, height). Best-effort.
+pub fn fetch_icon_bytes(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
     const ICON_H: u32 = 48;
     let raw = fetch_cover_bytes(app_id)?;
     let img = image::load_from_memory(&raw).ok()?;
@@ -76,5 +77,7 @@ pub fn fetch_icon_bytes(app_id: i64) -> Option<Vec<u8>> {
     if buf.is_empty() {
         return None;
     }
-    Some(buf)
+    let rgba = thumb.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    Some((buf, rgba.into_raw(), w, h))
 }

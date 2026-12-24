@@ -43,6 +43,14 @@ const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
 const VERSION: &str = env!("SGT_VERSION");
 const PLACEHOLDER_RED: egui::Color32 = egui::Color32::from_rgb(0xff, 0x4d, 0x4d);
 
+/// Message from an icon worker: app id, optional JPEG bytes (DB cache),
+/// RGBA pixels, width, height.
+type IconMsg = (i64, Option<Vec<u8>>, Vec<u8>, u32, u32);
+
+/// Embedded placeholder row logo (48x48 JPEG, ~1.4 KB) shown for games
+/// whose icon could not be fetched.
+const PLACEHOLDER_ICON: &[u8] = include_bytes!("../assets/placeholder_icon.jpg");
+
 /// Height of a dense game-list row (Steam-client style: logo + name).
 const ROW_H: f32 = 22.0;
 
@@ -128,10 +136,15 @@ struct RsgApp {
     names_backfill: Option<mpsc::Receiver<(i64, String)>>,
     /// Official names resolved by the backfill worker this run.
     names_resolved: usize,
-    /// Row-logo cache (app_id -> compact JPEG thumbnail of the store header).
-    icons: HashMap<i64, Vec<u8>>,
+    /// Decoded row-logo textures (app_id -> GPU texture), filled as the
+    /// async icon workers deliver them.
+    row_textures: HashMap<i64, egui::TextureHandle>,
+    /// Fallback logo for rows whose icon is missing / failed to fetch.
+    placeholder_icon: egui::TextureHandle,
     /// Receiver for the detached icon-backfill worker; None when idle.
-    icons_backfill: Option<mpsc::Receiver<(i64, Vec<u8>)>>,
+    icons_backfill: Option<mpsc::Receiver<IconMsg>>,
+    /// Receiver for the detached cached-icon decode worker; None when idle.
+    icons_decode: Option<mpsc::Receiver<IconMsg>>,
     /// Row logos resolved by the icon backfill worker this run.
     icons_resolved: usize,
     /// Live search query filtering both lists (empty = no filtering).
@@ -171,8 +184,10 @@ impl RsgApp {
             name_cache: HashMap::new(),
             names_backfill: None,
             names_resolved: 0,
-            icons: HashMap::new(),
+            row_textures: HashMap::new(),
+            placeholder_icon: make_placeholder_texture(&cc.egui_ctx),
             icons_backfill: None,
+            icons_decode: None,
             icons_resolved: 0,
             search: String::new(),
             search_last: String::new(),
@@ -182,7 +197,7 @@ impl RsgApp {
         app.picked = app.store.load_picked();
         app.name_cache = app.store.load_names();
         app.restore_last_spin();
-        app.icons = app.store.load_icons();
+        app.spawn_icon_decode(app.store.load_icons());
         app
     }
 
@@ -398,20 +413,20 @@ impl RsgApp {
         let ids: Vec<i64> = self
             .games
             .iter()
-            .filter(|g| seen.insert(g.app_id) && !self.icons.contains_key(&g.app_id))
+            .filter(|g| seen.insert(g.app_id) && !self.row_textures.contains_key(&g.app_id))
             .map(|g| g.app_id)
             .collect();
         if ids.is_empty() {
             return;
         }
-        let (tx, rx) = mpsc::channel::<(i64, Vec<u8>)>();
+        let (tx, rx) = mpsc::channel::<IconMsg>();
         let spawned = std::thread::Builder::new()
             .name("icon-backfill".into())
             .spawn(move || {
                 for id in ids {
                     std::thread::sleep(Duration::from_millis(400));
-                    if let Some(bytes) = cover::fetch_icon_bytes(id) {
-                        if tx.send((id, bytes)).is_err() {
+                    if let Some((jpeg, rgba, w, h)) = cover::fetch_icon_bytes(id) {
+                        if tx.send((id, Some(jpeg), rgba, w, h)).is_err() {
                             break; // UI gone
                         }
                     }
@@ -423,32 +438,65 @@ impl RsgApp {
         }
     }
 
+    /// Decodes cached row-logo JPEGs (from the DB) off the UI thread and
+    /// streams the results through the same drain path as the network worker.
+    fn spawn_icon_decode(&mut self, cached: HashMap<i64, Vec<u8>>) {
+        if cached.is_empty() || self.icons_decode.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<IconMsg>();
+        let spawned = std::thread::Builder::new()
+            .name("icon-decode".into())
+            .spawn(move || {
+                for (id, jpeg) in cached {
+                    if let Ok(img) = image::load_from_memory(&jpeg) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = (rgba.width(), rgba.height());
+                        let msg = (id, None, rgba.into_raw(), w, h);
+                        if tx.send(msg).is_err() {
+                            break; // UI gone
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.icons_decode = Some(rx);
+        }
+    }
+
     /// Drains backfilled row logos into the memory cache + SQLite. Returns
     /// true when anything arrived.
-    fn drain_icons(&mut self) -> bool {
-        let Some(rx) = &self.icons_backfill else {
-            return false;
-        };
-        let mut pending: Vec<(i64, Vec<u8>)> = Vec::new();
-        let mut finished = false;
-        loop {
-            match rx.try_recv() {
-                Ok(pair) => pending.push(pair),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
+    fn drain_icons(&mut self, ctx: &egui::Context) -> bool {
+        let mut pending: Vec<IconMsg> = Vec::new();
+        for slot in [&mut self.icons_backfill, &mut self.icons_decode] {
+            let Some(rx) = slot.as_mut() else {
+                continue;
+            };
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => pending.push(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
                 }
+            }
+            if finished {
+                *slot = None;
             }
         }
         let got = !pending.is_empty();
         self.icons_resolved += pending.len();
-        for (id, bytes) in pending {
-            self.store.save_icon(id, &bytes);
-            self.icons.insert(id, bytes);
-        }
-        if finished {
-            self.icons_backfill = None;
+        for (id, jpeg, rgba, w, h) in pending {
+            if let Some(jpeg) = jpeg {
+                self.store.save_icon(id, &jpeg);
+            }
+            let col = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let tex = ctx.load_texture(format!("icon{}", id), col, egui::TextureOptions::LINEAR);
+            self.row_textures.insert(id, tex);
         }
         got
     }
@@ -510,6 +558,19 @@ impl RsgApp {
         }
     }
 }
+/// Decode the embedded placeholder logo once into a GPU texture.
+fn make_placeholder_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let col = match image::load_from_memory(PLACEHOLDER_ICON) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = (rgba.width(), rgba.height());
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba.into_raw())
+        }
+        Err(_) => egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]),
+    };
+    ctx.load_texture("icon_placeholder", col, egui::TextureOptions::LINEAR)
+}
+
 fn list_panel(
     ui: &mut egui::Ui,
     title: &str,
@@ -517,7 +578,8 @@ fn list_panel(
     accent: egui::Color32,
     sel: &mut Option<usize>,
     pending: &mut Option<i64>,
-    icons: &HashMap<i64, Vec<u8>>,
+    textures: &HashMap<i64, egui::TextureHandle>,
+    placeholder: &egui::TextureHandle,
     scroll_sel: bool,
 ) {
     ui.horizontal(|ui| {
@@ -564,18 +626,14 @@ fn list_panel(
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
-                    // Row logo (downscaled store header); absent until the
-                    // async icon backfill delivers it.
-                    if let Some(bytes) = icons.get(&row.app_id) {
-                        ui.add(
-                            egui::Image::from_bytes(
-                                format!("icon{}", row.app_id),
-                                bytes.clone(),
-                            )
+                    // Row logo (downscaled store header); the embedded
+                    // placeholder stands in until it arrives / if fetch fails.
+                    let tex = textures.get(&row.app_id).unwrap_or(placeholder);
+                    ui.add(
+                        egui::Image::from_texture(tex)
                             .max_size(egui::vec2(44.0, ROW_H - 6.0)),
-                        );
-                        ui.add_space(6.0);
-                    }
+                    );
+                    ui.add_space(6.0);
                     let text = egui::RichText::new(row.display.clone());
                     // Unresolved placeholder names ("AppID 362890", empty,
                     // mojibake) and user-excluded entries stand out in red
@@ -604,7 +662,7 @@ impl eframe::App for RsgApp {
         // Pull live backfill results (names + row icons); repaint so list
         // rows update promptly.
         let got_names = self.drain_names();
-        let got_icons = self.drain_icons();
+        let got_icons = self.drain_icons(root.ctx());
         if got_names || got_icons {
             root.ctx().request_repaint();
         }
@@ -669,7 +727,7 @@ impl eframe::App for RsgApp {
                         format!("· resolving names: {}", self.names_resolved),
                     );
                 }
-                if self.icons_backfill.is_some() {
+                if self.icons_backfill.is_some() || self.icons_decode.is_some() {
                     ui.colored_label(MUTED, format!("· icons: {}", self.icons_resolved));
                 }
                 ui.colored_label(MUTED, self.status.as_str());
@@ -752,7 +810,8 @@ impl eframe::App for RsgApp {
                             PICKED_ORANGE,
                             &mut sel,
                             &mut pending_toggle,
-                            &self.icons,
+                            &self.row_textures,
+                            &self.placeholder_icon,
                             arrow_scroll && self.nav_picked,
                         );
                         self.picked_sel = sel;
@@ -764,7 +823,8 @@ impl eframe::App for RsgApp {
                             ACCENT,
                             &mut sel,
                             &mut pending_toggle,
-                            &self.icons,
+                            &self.row_textures,
+                            &self.placeholder_icon,
                             arrow_scroll && !self.nav_picked,
                         );
                         self.all_sel = sel;

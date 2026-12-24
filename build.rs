@@ -83,7 +83,7 @@ BEGIN
             VALUE "OriginalFilename", "SteamRouletteRust.exe\0"
             VALUE "ProductName", "Steam Roulette\0"
             VALUE "ProductVersion", "{version}\0"
-            VALUE "LegalCopyright", "Copyright (c) SakiSkai. All rights reserved.\0"
+            VALUE "LegalCopyright", "MIT License\0"
         END
     END
     BLOCK "VarFileInfo"
