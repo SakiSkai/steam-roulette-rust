@@ -92,7 +92,7 @@ jobs:
         run: |
           $tag = '${{ github.ref_name }}'
           $v = $tag -replace '^v', ''
-          gh release download $tag --pattern "SteamRouletteRust_$v.exe" --dir verify
+          gh release download $tag --pattern "SteamRouletteRust_$v.exe*" --dir verify
           $hash = (Get-FileHash "verify/SteamRouletteRust_$v.exe" -Algorithm SHA256).Hash.ToLower()
           $published = (Get-Content "verify/SteamRouletteRust_$v.exe.sha256" -Raw).Trim()
           if (-not $published.StartsWith($hash)) {
