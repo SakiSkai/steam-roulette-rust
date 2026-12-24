@@ -144,3 +144,32 @@ pub fn fetch_hero_bytes(app_id: i64) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty())?;
     Some(bytes)
 }
+
+/// Fetches the current version from GitHub: the tag of the newest release.
+/// Release tags are `build-<N>` (current scheme) or legacy `v<semver>`;
+/// both map to the dotted version shown in the UI. Best-effort: `None`
+/// means "keep the compile-time version".
+pub fn fetch_latest_version() -> Option<String> {
+    let bytes = agent()
+        .get("https://api.github.com/repos/SakiSkai/steam-roulette-rust/releases/latest")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_vec()
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let tag = value.get("tag_name")?.as_str()?;
+    Some(display_version(tag))
+}
+
+/// Maps a release tag to the version string shown in the UI:
+/// `build-23` -> `0.1.0.23`, legacy `v0.1.0.18` -> `0.1.0.18`.
+fn display_version(tag: &str) -> String {
+    let t = tag.trim_start_matches('v');
+    match t.strip_prefix("build-") {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+            format!("0.1.0.{n}")
+        }
+        _ => t.to_string(),
+    }
+}

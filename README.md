@@ -11,12 +11,13 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
 - **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm (Esc or closing it cancels).
 - **Selection-driven cover preview** — selecting a game in either list (Picked or All Games) updates the central cover area.
+- **Selection memory** — the last game selected before closing is remembered and re-highlighted (cover preview included) on the next launch.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
 - **Arrow-key navigation** — Up/Down move the selection in the list you last clicked (defaults to All Games); the selection scrolls into view and updates the cover area.
 - **Unresolved names highlighted** — entries whose name hasn't been resolved yet (e.g. "AppID 362890") render in red bold in both lists until the background backfill replaces them.
 - **Row logos** — each list row shows a small Steam logo capsule (Steam-client style) instead of a number; logos are downloaded, downscaled and cached in SQLite by a background worker, building up gradually without ever blocking the UI.
-- **Versioned executable** — the exe carries a Windows version resource (file version, product name, company *SakiSkai*, language English/US) stamped at build time; the About window (F1) shows the release version.
+- **Versioned executable** — the exe carries a Windows version resource (file version, product name, company *SakiSkai*, language English/US) stamped at build time; the window title and About window (F1) fetch the latest GitHub release version at runtime, and release artifacts are named `SteamRouletteRust_<version>.exe`.
 - **Automatic name backfill** — entries whose local manifest only yielded a placeholder name (`appid_12345`) are resolved to their official Steam store names by a background worker; resolved names are cached in the database, so the list improves over time without ever blocking the UI.
 - **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
 - **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.
@@ -47,11 +48,7 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 
 ## Releases
 
-Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes it as a release — no installer, just download and run `SteamRouletteRust.exe`.
-
-## Releases
-
-Releases are **not version-numbered**: each one is identified by its workflow run number (release `build-<N>`, exe Windows version resource `0.1.0.<N>`), so every push gets exactly one release and version numbers can never drift or collide. The Cargo.toml package version stays at the plain base (`0.1.0`); bump the first three components by hand to start a new series.
+Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes it as a release — no installer, just download and run. Releases are **not version-numbered**: each one is identified by its workflow run number (release tag `build-<N>`, exe Windows version resource `0.1.0.<N>`, artifact file `SteamRouletteRust_<version>.exe`), so every push gets exactly one release and version numbers can never drift or collide. The Cargo.toml package version stays at the plain base (`0.1.0`); bump the first three components by hand to start a new series.
 
 ## License
 

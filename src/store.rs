@@ -30,6 +30,7 @@ pub struct PanelState {
 }
 
 const PANEL_STATE_KEY: &str = "panel_game_area_state";
+const LAST_SELECTED_KEY: &str = "last_selected_app";
 
 pub struct Store {
     conn: Connection,
@@ -192,6 +193,27 @@ impl Store {
                 params![PANEL_STATE_KEY, json],
             );
         }
+    }
+
+    // ---- last selected game (startup highlight restore) ----
+
+    pub fn load_last_selected(&self) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT value FROM preferences WHERE key = ?1",
+                params![LAST_SELECTED_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+    }
+
+    pub fn save_last_selected(&self, app_id: i64) {
+        let _ = self.conn.execute(
+            "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LAST_SELECTED_KEY, app_id.to_string()],
+        );
     }
 
     // ---- fetched game names (placeholder-name backfill cache) ----

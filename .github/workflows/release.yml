@@ -44,7 +44,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/SteamRouletteRust.exe dist/SteamRouletteRust.exe
+          # Artifact name always carries the version: SteamRouletteRust_<version>.exe
+          Copy-Item target/release/SteamRouletteRust.exe "dist/SteamRouletteRust_${{ steps.tag.outputs.version }}.exe"
 
       - name: Audit exe version metadata
         shell: pwsh
@@ -52,7 +53,7 @@ jobs:
           # Fail the release if the stamped exe version resource disagrees with
           # the computed version (digits-only comparison, locale-proof).
           $expected = '${{ steps.tag.outputs.version }}' -replace '\D', ''
-          $actual = (Get-Item dist/SteamRouletteRust.exe).VersionInfo.FileVersion
+          $actual = (Get-Item "dist/SteamRouletteRust_${{ steps.tag.outputs.version }}.exe").VersionInfo.FileVersion
           $actualDigits = "$actual" -replace '\D', ''
           if ($actualDigits -ne $expected) {
             throw "exe FileVersion '$actual' does not match computed version '${{ steps.tag.outputs.version }}'"
@@ -71,7 +72,7 @@ jobs:
             gh release delete $tag --yes --cleanup-tag
           }
           gh release create $tag `
-            "dist/SteamRouletteRust.exe" `
+            "dist/SteamRouletteRust_${{ steps.tag.outputs.version }}.exe" `
             --target "${{ github.sha }}" `
             --title "Build ${{ steps.tag.outputs.version }}" `
             --generate-notes

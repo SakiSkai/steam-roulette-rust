@@ -114,11 +114,19 @@ struct RsgApp {
     library_paths: Vec<String>,
     picked_sel: Option<usize>,
     all_sel: Option<usize>,
+    /// App id of the last selection from a previous run; consumed once the
+    /// lists load so its highlight can be restored on startup.
+    pending_sel_app: Option<i64>,
     /// Which list the arrow keys navigate (true = Picked); retargeted on row click.
     nav_picked: bool,
     /// App id of the latest spin/confirm; synced into the list selection
     /// (highlight + scroll + arrow-key target) on the next frame.
     spin_sel_app: Option<i64>,
+    /// Live version shown in the window title and About form; starts at the
+    /// compile-time `VERSION` and is replaced by the latest GitHub release.
+    live_version: String,
+    /// Receiver for the detached latest-release version worker; None when idle.
+    version_rx: Option<mpsc::Receiver<String>>,
     status: String,
     busy: bool,
     need_autoscan: bool,
@@ -184,8 +192,11 @@ impl RsgApp {
             library_paths: Vec::new(),
             picked_sel: None,
             all_sel: None,
+            pending_sel_app: None,
             nav_picked: false,
             spin_sel_app: None,
+            live_version: VERSION.to_string(),
+            version_rx: None,
             status: "Scanning for Steam libraries...".into(),
             busy: false,
             need_autoscan: true,
@@ -216,7 +227,10 @@ impl RsgApp {
         app.picked = app.store.load_picked();
         app.name_cache = app.store.load_names();
         app.restore_last_spin();
+        // Remember the last selected game across restarts (highlight restore).
+        app.pending_sel_app = app.store.load_last_selected();
         app.spawn_icon_decode(app.store.load_icons());
+        app.spawn_version_fetch();
         app
     }
 
@@ -343,6 +357,56 @@ impl RsgApp {
             }
         }
         self.busy = false;
+    }
+
+    /// Spawns ONE detached worker that resolves the current version from
+    /// GitHub (the latest release tag) so the window title and About form
+    /// track the published build instead of the compile-time constant.
+    fn spawn_version_fetch(&mut self) {
+        let (tx, rx) = mpsc::channel::<String>();
+        let spawned = std::thread::Builder::new()
+            .name("version-fetch".into())
+            .spawn(move || {
+                if let Some(v) = cover::fetch_latest_version() {
+                    let _ = tx.send(v);
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.version_rx = Some(rx);
+        }
+    }
+
+    /// Drains the fetched GitHub version into the live version string,
+    /// pushing the new title to the window. Returns true when it changed.
+    fn drain_version(&mut self, ctx: &egui::Context) -> bool {
+        let Some(rx) = &self.version_rx else {
+            return false;
+        };
+        let mut changed = false;
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(v) => {
+                    if v != self.live_version {
+                        self.live_version = v.clone();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                            "Steam Roulette {v}"
+                        )));
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.version_rx = None;
+        }
+        changed
     }
 
     /// Spawns ONE detached worker that fetches official names for games whose
@@ -694,7 +758,8 @@ impl eframe::App for RsgApp {
             self.last_drain = std::time::Instant::now();
             let got_names = self.drain_names();
             let got_icons = self.drain_icons(root.ctx());
-            if got_names || got_icons {
+            let got_version = self.drain_version(root.ctx());
+            if got_names || got_icons || got_version {
                 root.ctx().request_repaint();
             }
         }
@@ -808,6 +873,26 @@ impl eframe::App for RsgApp {
                     spin_scroll = true;
                 }
             }
+            // Restore the previous run's selection on startup: kept pending
+            // until the lists actually contain the game (scan is async),
+            // then highlighted + scrolled into view exactly like a spin.
+            if let Some(app_id) = self.pending_sel_app {
+                let found = if let Some(i) = picked_rows.iter().position(|r| r.app_id == app_id) {
+                    self.picked_sel = Some(i);
+                    self.nav_picked = true;
+                    true
+                } else if let Some(i) = all_rows.iter().position(|r| r.app_id == app_id) {
+                    self.all_sel = Some(i);
+                    self.nav_picked = false;
+                    true
+                } else {
+                    false
+                };
+                if found {
+                    spin_scroll = true;
+                    self.pending_sel_app = None;
+                }
+            }
             // Arrow keys Up/Down navigate the list that owns the selection;
             // clicking a row retargets them to that list. Disabled while the
             // search box has focus so typing isn't hijacked.
@@ -891,6 +976,21 @@ impl eframe::App for RsgApp {
                         self.nav_picked = true;
                     } else if self.all_sel.is_some() && self.all_sel != before_all {
                         self.nav_picked = false;
+                    }
+                    // Persist the selection so the next run can restore it.
+                    if self.picked_sel.is_some() && self.picked_sel != before_picked {
+                        if let Some(i) = self.picked_sel {
+                            if let Some(row) = picked_rows.get(i) {
+                                self.store.save_last_selected(row.app_id);
+                            }
+                        }
+                    }
+                    if self.all_sel.is_some() && self.all_sel != before_all {
+                        if let Some(i) = self.all_sel {
+                            if let Some(row) = all_rows.get(i) {
+                                self.store.save_last_selected(row.app_id);
+                            }
+                        }
                     }
                     // Selecting a row updates the central cover/name area.
                     if let Some(i) = self.picked_sel {
@@ -1001,7 +1101,7 @@ impl eframe::App for RsgApp {
                 .default_size((380.0, 0.0))
                 .show(root.ctx(), |ui| {
                     ui.heading("Steam Roulette");
-                    ui.label(format!("Version {VERSION}"));
+                    ui.label(format!("Version {}", self.live_version));
                     ui.label("by SakiSkai");
                     ui.separator();
                     ui.label("A random Steam game launcher.");
