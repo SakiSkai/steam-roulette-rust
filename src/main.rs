@@ -160,6 +160,10 @@ struct RsgApp {
 impl RsgApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(dark_visuals(egui::Visuals::dark()));
+        // Text labels must not swallow clicks: egui's default style makes
+        // Labels selectable, so a click on a game's name was consumed by the
+        // label instead of reaching the row's Sense::click() underneath.
+        cc.egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
         install_cjk_fallback_fonts(&cc.egui_ctx);
         let mut app = Self {
             store: Store::open(),
