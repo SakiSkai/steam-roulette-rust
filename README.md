@@ -51,7 +51,7 @@ Every push to `main` triggers a GitHub Actions workflow that builds an optimized
 
 ## Versioning
 
-Versions are four components (`0.1.0.N`) and are computed dynamically by CI on every push to `main`: the workflow finds the highest existing `v0.1.0.N` git tag, increments it, stamps that version into the exe's Windows version resource, publishes the release, and then writes the resolved version back into `Cargo.toml`/`Cargo.lock` (a `chore(release): … [skip ci]` commit). The git tag history is therefore the single source of truth — version numbers can never drift or be forgotten across pushes.
+Versions are four components (`0.1.0.N`) and are computed dynamically by CI on every push to `main`: the workflow finds the highest existing `v0.1.0.N` git tag, increments it, stamps that version into the exe's Windows version resource, publishes the release, and then writes the resolved version back into `Cargo.toml`/`Cargo.lock` as semver build metadata (`0.1.0+N`, since Cargo rejects four-part versions) via a `chore(release): … [skip ci]` commit. The git tag history is therefore the single source of truth — version numbers can never drift or be forgotten across pushes.
 
 Local builds read the same value from `Cargo.toml`, so run `git pull` after a release to keep your local exe version in sync. To start a new version series (e.g. `0.2.0`), bump the first three components in `Cargo.toml` by hand; CI picks up the new base automatically.
 

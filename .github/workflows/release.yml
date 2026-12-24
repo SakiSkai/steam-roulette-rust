@@ -34,6 +34,9 @@ jobs:
           # the highest existing v<base>.N tag + 1, so the git history is the
           # single source of truth and versions never drift across pushes.
           $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          # A previous write-back may have left semver build metadata (+N)
+          # in the manifest; it is not part of the base series.
+          $cargo = $cargo -replace '\+.*$', ''
           $parts = $cargo.Split('.')
           $base = ($parts | Select-Object -First 3) -join '.'
           $highest = 0
@@ -49,14 +52,18 @@ jobs:
       - name: Sync Cargo.toml / Cargo.lock to computed version
         shell: pwsh
         run: |
-          # Write the resolved 4-part version into both manifests; the build
-          # uses --locked, so Cargo.lock must agree with Cargo.toml.
+          # Cargo only accepts semver (max three numeric parts), so the fourth
+          # release component is written back as semver build metadata
+          # ("0.1.0+N"). build.rs folds it back into the dotted 4-part form for
+          # local builds; the --locked build needs Cargo.lock to agree.
           $v = '${{ steps.tag.outputs.version }}'
+          $p = $v.Split('.')
+          $meta = ((($p | Select-Object -First 3) -join '.')) + ('+' + $p[-1])
           $toml = Get-Content Cargo.toml -Raw
-          $toml = $toml -replace '(?m)^(version\s*=\s*)"[^"]+"', ('$1"' + $v + '"')
+          $toml = $toml -replace '(?m)^(version\s*=\s*)"[^"]+"', ('$1"' + $meta + '"')
           Set-Content Cargo.toml $toml -NoNewline
           $lock = Get-Content Cargo.lock -Raw
-          $lock = $lock -replace '(name = "rsg_exec"\r?\nversion = )"[^"]+"', ('$1"' + $v + '"')
+          $lock = $lock -replace '(name = "rsg_exec"\r?\nversion = )"[^"]+"', ('$1"' + $meta + '"')
           Set-Content Cargo.lock $lock -NoNewline
 
       - name: Build release binary

@@ -116,6 +116,9 @@ struct RsgApp {
     all_sel: Option<usize>,
     /// Which list the arrow keys navigate (true = Picked); retargeted on row click.
     nav_picked: bool,
+    /// App id of the latest spin/confirm; synced into the list selection
+    /// (highlight + scroll + arrow-key target) on the next frame.
+    spin_sel_app: Option<i64>,
     status: String,
     busy: bool,
     need_autoscan: bool,
@@ -182,6 +185,7 @@ impl RsgApp {
             picked_sel: None,
             all_sel: None,
             nav_picked: false,
+            spin_sel_app: None,
             status: "Scanning for Steam libraries...".into(),
             busy: false,
             need_autoscan: true,
@@ -548,6 +552,10 @@ impl RsgApp {
         self.cur_app_id = pick.app_id;
         self.set_cover_request(pick.app_id);
         self.status = format!("Rolled: {} — confirm to launch.", pick.name);
+        self.spin_sel_app = Some(pick.app_id);
+        // The rolled game joins the Picked list immediately on spin.
+        self.picked.insert(pick.app_id);
+        self.persist_picked();
         // Launch is NOT immediate: the user confirms via the modal prompt.
         self.confirm_pick = Some(pick);
     }
@@ -563,6 +571,10 @@ impl RsgApp {
             self.recent.pop_back();
         }
         self.picked.insert(pick.app_id);
+        // The pick left the All Games list for the Picked list: drop the
+        // stale index so the highlight follows the game into Picked.
+        self.all_sel = None;
+        self.spin_sel_app = Some(pick.app_id);
         self.persist_picked();
         self.store.save_panel_state(&PanelState {
             game_name: pick.name.clone(),
@@ -781,6 +793,21 @@ impl eframe::App for RsgApp {
                     app_id: g.app_id,
                 })
                 .collect();
+            // A spin just rolled a game (or a confirmed spin moved it into
+            // the Picked list): highlight it in whichever list shows it,
+            // retarget arrow-key navigation and scroll it into view.
+            let mut spin_scroll = false;
+            if let Some(app_id) = self.spin_sel_app.take() {
+                if let Some(i) = picked_rows.iter().position(|r| r.app_id == app_id) {
+                    self.picked_sel = Some(i);
+                    self.nav_picked = true;
+                    spin_scroll = true;
+                } else if let Some(i) = all_rows.iter().position(|r| r.app_id == app_id) {
+                    self.all_sel = Some(i);
+                    self.nav_picked = false;
+                    spin_scroll = true;
+                }
+            }
             // Arrow keys Up/Down navigate the list that owns the selection;
             // clicking a row retargets them to that list. Disabled while the
             // search box has focus so typing isn't hijacked.
@@ -838,7 +865,7 @@ impl eframe::App for RsgApp {
                                 &mut pending_toggle,
                                 &self.row_textures,
                                 &self.placeholder_icon,
-                                arrow_scroll && self.nav_picked,
+                                (arrow_scroll || spin_scroll) && self.nav_picked,
                             );
                             self.picked_sel = sel;
                         },
@@ -854,7 +881,7 @@ impl eframe::App for RsgApp {
                         &mut pending_toggle,
                         &self.row_textures,
                         &self.placeholder_icon,
-                        arrow_scroll && !self.nav_picked,
+                            (arrow_scroll || spin_scroll) && !self.nav_picked,
                     );
                     self.all_sel = sel;
                     // Clicking a row retargets arrow-key navigation to
@@ -879,9 +906,8 @@ impl eframe::App for RsgApp {
                 });
         }
 
-        // --- central (C# panelMain): SPIN on top, cover + game name / AppID below.
-        egui::CentralPanel::default().show(root, |ui| {
-            // C# panelButtonArea (Dock=Top) with the big SPIN button.
+        // --- bottom bar: the big SPIN button pinned to the bottom edge.
+        egui::Panel::bottom("spin_bar").show(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(8.0);
                 let spin = ui.add(
@@ -895,6 +921,10 @@ impl eframe::App for RsgApp {
                 }
                 ui.add_space(8.0);
             });
+        });
+        // --- central (C# panelMain): cover art + game name / AppID on top,
+        //     SPIN button in the bottom bar beneath.
+        egui::CentralPanel::default().show(root, |ui| {
             // C# panelGameArea: cover zoomed to fill, name/AppID shown beneath.
             let avail = ui.available_size();
             ui.vertical_centered(|ui| {

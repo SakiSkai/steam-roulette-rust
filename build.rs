@@ -3,9 +3,10 @@
 //!
 //! No external crates. Version precedence:
 //! 1. `SGT_VERSION` env var (set by CI to the computed release version),
-//! 2. the Cargo.toml package version — CI writes the resolved 4-part version
-//!    back into Cargo.toml after every release, so a `git pull` keeps local
-//!    builds consistent with published releases,
+//! 2. the Cargo.toml package version — CI writes the fourth release component
+//!    back as semver build metadata (`0.1.0+N`), which is folded into the
+//!    dotted 4-part form here, so a `git pull` keeps local builds consistent
+//!    with published releases,
 //! 3. the newest git tag (`git describe`) as a last-resort fallback.
 //! The VERSIONINFO resource is compiled with the Windows SDK's rc.exe when
 //! present; if it is missing the build still succeeds (the resource is cosmetic
@@ -24,8 +25,19 @@ fn main() {
         .map(|v| v.trim().trim_start_matches('v').to_string())
         .filter(|v| !v.is_empty())
         .or_else(|| {
+            // CI may have written the 4th component as semver build metadata
+            // ("0.1.0+N"); fold it back into the dotted 4-part form.
             let pkg = env!("CARGO_PKG_VERSION");
-            (!pkg.is_empty()).then(|| pkg.to_string())
+            match pkg.split_once('+') {
+                Some((base, meta))
+                    if !base.is_empty()
+                        && !meta.is_empty()
+                        && meta.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    Some(format!("{base}.{meta}"))
+                }
+                _ => (!pkg.is_empty()).then(|| pkg.to_string()),
+            }
         })
         .or_else(git_tag_version)
         .unwrap_or_else(|| "0.0.0".to_string());
