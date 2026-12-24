@@ -6,6 +6,7 @@
 //  - images(app_id PRIMARY KEY, data)        cover art blobs
 //  - picked_games(app_id PRIMARY KEY)        spin history
 //  - excluded_games(app_id PRIMARY KEY)      right-click exclusions
+//  - app_icons(app_id PRIMARY KEY, data)     small row-logo thumbnails
 //  - preferences(key PRIMARY KEY, value)     last-winner panel state, etc.
 //
 // Audit fixes baked in vs. the C# original:
@@ -61,7 +62,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS game_names (
                  app_id INTEGER PRIMARY KEY,
                  name    TEXT NOT NULL
-             );",
+            );
+            CREATE TABLE IF NOT EXISTS app_icons (
+                app_id INTEGER PRIMARY KEY,
+                data    BLOB NOT NULL
+            );",
         )
         .expect("SQLite schema creation failed");
         Self { conn }
@@ -190,20 +195,37 @@ impl Store {
             params![app_id, name],
         );
     }
+
+    // ---- small row-logo icons (Steam-client style list logos) ----
+
+    pub fn load_icons(&self) -> std::collections::HashMap<i64, Vec<u8>> {
+        let Ok(mut rows) = self.conn.prepare("SELECT app_id, data FROM app_icons") else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(map) = rows
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+        else {
+            return std::collections::HashMap::new();
+        };
+        map
+    }
+
+    pub fn save_icon(&self, app_id: i64, bytes: &[u8]) {
+        let _ = self.conn.execute(
+            "INSERT INTO app_icons (app_id, data) VALUES (?1, ?2)
+             ON CONFLICT(app_id) DO UPDATE SET data = excluded.data",
+            params![app_id, bytes],
+        );
+    }
 }
 
 /// The database file lives next to the running .exe — the app's portable home.
-/// A legacy `rsg_exec.db` next to the exe is migrated (renamed) on first launch.
 pub fn db_path() -> PathBuf {
     let dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette"));
     std::fs::create_dir_all(&dir).ok();
-    let current = dir.join("SteamRouletteRust.db");
-    let legacy = dir.join("rsg_exec.db");
-    if legacy.exists() && !current.exists() && std::fs::rename(&legacy, &current).is_err() {
-        return legacy; // rename failed (e.g. locked by another copy); keep using the legacy file
-    }
-    current
+    dir.join("SteamRouletteRust.db")
 }

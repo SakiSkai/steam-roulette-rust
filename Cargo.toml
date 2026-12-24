@@ -11,7 +11,8 @@ path = "src/main.rs"
 # glow = OpenGL backend; avoids pulling in wgpu + naga (multi-MB savings)
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.38.1"
-# Only the JPEG decoder is needed (Steam headers are JPEG; nothing is re-encoded)
+# Only the JPEG decoder/encoder is needed (Steam headers are JPEG; row logos
+# are downscaled + re-encoded JPEG thumbnails)
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 open = "5.4.5"
 rand = "0.10.5"

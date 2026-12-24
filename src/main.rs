@@ -37,11 +37,14 @@ const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xee, 0xf5);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x7f, 0x8c, 0x9d);
 const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
 /// Effective release version. CI stamps `SGT_VERSION` with the computed
-/// release tag (e.g. 0.1.0.9); local builds fall back to the Cargo.toml
-/// version. Shown in the About window and embedded in the PE version
+/// release tag (e.g. 0.1.0.9); local builds fall back to the newest git
+/// tag. Shown in the About window and embedded in the PE version
 /// resource by build.rs.
 const VERSION: &str = env!("SGT_VERSION");
 const PLACEHOLDER_RED: egui::Color32 = egui::Color32::from_rgb(0xff, 0x4d, 0x4d);
+
+/// Height of a dense game-list row (Steam-client style: logo + name).
+const ROW_H: f32 = 22.0;
 
 /// Mirrors the C# RECENT_WINDOW constant.
 const RECENT_WINDOW: usize = 5;
@@ -125,6 +128,12 @@ struct RsgApp {
     names_backfill: Option<mpsc::Receiver<(i64, String)>>,
     /// Official names resolved by the backfill worker this run.
     names_resolved: usize,
+    /// Row-logo cache (app_id -> compact JPEG thumbnail of the store header).
+    icons: HashMap<i64, Vec<u8>>,
+    /// Receiver for the detached icon-backfill worker; None when idle.
+    icons_backfill: Option<mpsc::Receiver<(i64, Vec<u8>)>>,
+    /// Row logos resolved by the icon backfill worker this run.
+    icons_resolved: usize,
     /// Live search query filtering both lists (empty = no filtering).
     search: String,
     /// Previous trimmed/lowercased query; changing it drops stale selections.
@@ -162,6 +171,9 @@ impl RsgApp {
             name_cache: HashMap::new(),
             names_backfill: None,
             names_resolved: 0,
+            icons: HashMap::new(),
+            icons_backfill: None,
+            icons_resolved: 0,
             search: String::new(),
             search_last: String::new(),
             search_focused: false,
@@ -170,6 +182,7 @@ impl RsgApp {
         app.picked = app.store.load_picked();
         app.name_cache = app.store.load_names();
         app.restore_last_spin();
+        app.icons = app.store.load_icons();
         app
     }
 
@@ -279,6 +292,7 @@ impl RsgApp {
                 // "Black Mesa missing from the list" bug).
                 self.sort_games();
                 self.spawn_name_backfill();
+                self.spawn_icon_backfill();
                 self.picked_sel = None;
                 self.all_sel = None;
                 self.status = format!(
@@ -372,6 +386,73 @@ impl RsgApp {
         got
     }
 
+    /// Spawns ONE detached worker that downloads small row logos (the store
+    /// header downscaled to a compact JPEG) for games missing one from the
+    /// cache (~400ms between requests). Guard: never respawns while a worker
+    /// is still running (receiver is Some).
+    fn spawn_icon_backfill(&mut self) {
+        if self.icons_backfill.is_some() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let ids: Vec<i64> = self
+            .games
+            .iter()
+            .filter(|g| seen.insert(g.app_id) && !self.icons.contains_key(&g.app_id))
+            .map(|g| g.app_id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<(i64, Vec<u8>)>();
+        let spawned = std::thread::Builder::new()
+            .name("icon-backfill".into())
+            .spawn(move || {
+                for id in ids {
+                    std::thread::sleep(Duration::from_millis(400));
+                    if let Some(bytes) = cover::fetch_icon_bytes(id) {
+                        if tx.send((id, bytes)).is_err() {
+                            break; // UI gone
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.icons_backfill = Some(rx);
+        }
+    }
+
+    /// Drains backfilled row logos into the memory cache + SQLite. Returns
+    /// true when anything arrived.
+    fn drain_icons(&mut self) -> bool {
+        let Some(rx) = &self.icons_backfill else {
+            return false;
+        };
+        let mut pending: Vec<(i64, Vec<u8>)> = Vec::new();
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(pair) => pending.push(pair),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        let got = !pending.is_empty();
+        self.icons_resolved += pending.len();
+        for (id, bytes) in pending {
+            self.store.save_icon(id, &bytes);
+            self.icons.insert(id, bytes);
+        }
+        if finished {
+            self.icons_backfill = None;
+        }
+        got
+    }
+
     fn spin(&mut self) {
         if self.busy {
             return; // re-entrancy guard (audit bug #2)
@@ -429,7 +510,6 @@ impl RsgApp {
         }
     }
 }
-
 fn list_panel(
     ui: &mut egui::Ui,
     title: &str,
@@ -437,6 +517,7 @@ fn list_panel(
     accent: egui::Color32,
     sel: &mut Option<usize>,
     pending: &mut Option<i64>,
+    icons: &HashMap<i64, Vec<u8>>,
     scroll_sel: bool,
 ) {
     ui.horizontal(|ui| {
@@ -453,18 +534,25 @@ fn list_panel(
         .id_salt(if accent == PICKED_ORANGE { "picked_scroll" } else { "all_scroll" })
         .show(ui, |ui| {
         for (i, row) in rows.iter().enumerate() {
-            let text = egui::RichText::new(row.display.clone());
-            // Unresolved placeholder names ("AppID 362890", empty, mojibake)
-            // stand out in red bold so users spot pending backfill instantly.
-            let text = if is_placeholder_name(&row.display) {
-                text.color(PLACEHOLDER_RED).strong()
-            } else if *sel == Some(i) {
-                text.strong()
-            } else {
-                text
-            };
-            let resp = ui.selectable_label(*sel == Some(i), text);
-            if scroll_sel && *sel == Some(i) {
+            let selected = *sel == Some(i);
+            // Dense full-width row, Steam-client style: logo capsule + name.
+            // The whole row responds to click / right-click.
+            let (rect, resp) = ui.allocate_at_least(
+                egui::vec2(ui.available_width(), ROW_H),
+                egui::Sense::click(),
+            );
+            if selected {
+                ui.painter().rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            if scroll_sel && selected {
                 resp.scroll_to_me(None);
             }
             if resp.clicked() {
@@ -473,6 +561,35 @@ fn list_panel(
             if resp.secondary_clicked() {
                 *pending = Some(row.app_id);
             }
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            child.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    // Row logo (downscaled store header); absent until the
+                    // async icon backfill delivers it.
+                    if let Some(bytes) = icons.get(&row.app_id) {
+                        ui.add(
+                            egui::Image::from_bytes(
+                                format!("icon{}", row.app_id),
+                                bytes.clone(),
+                            )
+                            .max_size(egui::vec2(44.0, ROW_H - 6.0)),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    let text = egui::RichText::new(row.display.clone());
+                    // Unresolved placeholder names ("AppID 362890", empty,
+                    // mojibake) and user-excluded entries stand out in red
+                    // bold until the backfill replaces them / unexclusion.
+                    let text = if is_placeholder_name(&row.display) || row.display.contains("[EXCLUDED]") {
+                        text.color(PLACEHOLDER_RED).strong()
+                    } else if selected {
+                        text.strong()
+                    } else {
+                        text
+                    };
+                    ui.label(text);
+                });
+            });
         }
     });
 }
@@ -484,8 +601,11 @@ impl eframe::App for RsgApp {
             self.need_autoscan = false;
             self.rescan();
         }
-        // Pull live name-backfill results; repaint so list rows update promptly.
-        if self.drain_names() {
+        // Pull live backfill results (names + row icons); repaint so list
+        // rows update promptly.
+        let got_names = self.drain_names();
+        let got_icons = self.drain_icons();
+        if got_names || got_icons {
             root.ctx().request_repaint();
         }
 
@@ -549,6 +669,9 @@ impl eframe::App for RsgApp {
                         format!("· resolving names: {}", self.names_resolved),
                     );
                 }
+                if self.icons_backfill.is_some() {
+                    ui.colored_label(MUTED, format!("· icons: {}", self.icons_resolved));
+                }
                 ui.colored_label(MUTED, self.status.as_str());
             });
         });
@@ -575,14 +698,8 @@ impl eframe::App for RsgApp {
                 .iter()
                 .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
                 .filter(|g| !self.picked.contains(&g.app_id))
-                .enumerate()
-                .map(|(n, g)| GameRow {
-                    display: format!(
-                        "{}. {}{}",
-                        n + 1,
-                        g.name,
-                        tags_for(&self.excluded, &self.recent, g.app_id)
-                    ),
+                .map(|g| GameRow {
+                    display: format!("{}{}", g.name, tags_for(&self.excluded, &self.recent, g.app_id)),
                     app_id: g.app_id,
                 })
                 .collect();
@@ -635,7 +752,8 @@ impl eframe::App for RsgApp {
                             PICKED_ORANGE,
                             &mut sel,
                             &mut pending_toggle,
-                        arrow_scroll && self.nav_picked,
+                            &self.icons,
+                            arrow_scroll && self.nav_picked,
                         );
                         self.picked_sel = sel;
                         let mut sel = self.all_sel;
@@ -646,6 +764,7 @@ impl eframe::App for RsgApp {
                             ACCENT,
                             &mut sel,
                             &mut pending_toggle,
+                            &self.icons,
                             arrow_scroll && !self.nav_picked,
                         );
                         self.all_sel = sel;

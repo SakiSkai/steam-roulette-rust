@@ -2,23 +2,49 @@
 //! the effective release version to the code as `SGT_VERSION`.
 //!
 //! No external crates: the version string comes from the `SGT_VERSION` env var
-//! (set by CI to the computed release tag, e.g. 0.1.0.9) or falls back to the
-//! Cargo.toml version for local builds. The VERSIONINFO resource is compiled
-//! with the Windows SDK's rc.exe when present; if it is missing the build
-//! still succeeds (the resource is cosmetic metadata).
+//! (set by CI to the computed release tag, e.g. 0.1.0.9) or, for local builds,
+//! from the newest git tag (`git describe`). Only if neither exists does it
+//! fall back to the Cargo.toml base version. The VERSIONINFO resource is
+//! compiled with the Windows SDK's rc.exe when present; if it is missing the
+//! build still succeeds (the resource is cosmetic metadata).
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SGT_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
+    // Keep the local (git-describe) fallback fresh across commits.
+    println!("cargo:rerun-if-changed=.git/HEAD");
 
     let version = std::env::var("SGT_VERSION")
-        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+        .ok()
+        .map(|v| v.trim().trim_start_matches('v').to_string())
+        .or(git_tag_version())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=SGT_VERSION={version}");
 
     #[cfg(windows)]
     stamp_version_resource(&version);
+}
+
+/// Newest git tag without its leading `v`, e.g. `v0.1.0.11` -> `0.1.0.11`.
+/// Used as the version for local builds so the exe metadata matches releases.
+fn git_tag_version() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["describe", "--tags", "--abbrev=0"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tag = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let v = tag.trim_start_matches('v');
+    if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(v.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]

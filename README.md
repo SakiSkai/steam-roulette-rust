@@ -15,11 +15,12 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
 - **Arrow-key navigation** — Up/Down move the selection in the list you last clicked (defaults to All Games); the selection scrolls into view and updates the cover area.
 - **Unresolved names highlighted** — entries whose name hasn't been resolved yet (e.g. "AppID 362890") render in red bold in both lists until the background backfill replaces them.
+- **Row logos** — each list row shows a small Steam logo capsule (Steam-client style) instead of a number; logos are downloaded, downscaled and cached in SQLite by a background worker, building up gradually without ever blocking the UI.
 - **Versioned executable** — the exe carries a Windows version resource (file version, product name, company *SakiSkai*, language English/US) stamped at build time; the About window (F1) shows the release version.
 - **Automatic name backfill** — entries whose local manifest only yielded a placeholder name (`appid_12345`) are resolved to their official Steam store names by a background worker; resolved names are cached in the database, so the list improves over time without ever blocking the UI.
 - **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
 - **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.
-- **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`SteamRouletteRust.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state. A legacy `rsg_exec.db` is migrated automatically on first launch.
+- **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`SteamRouletteRust.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state.
 
 ## Build
 
