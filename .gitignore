@@ -15,3 +15,5 @@ Thumbs.db
 *.db-shm
 # CI release-asset staging directory
 /dist/
+# Agent planning notes (local only)
+.pi/plan/
