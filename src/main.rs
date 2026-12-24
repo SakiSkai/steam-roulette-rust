@@ -374,12 +374,9 @@ impl eframe::App for RsgApp {
                         ui.close();
                     }
                 });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("About  (F1)").clicked() {
-                        self.show_about = true;
-                        ui.close();
-                    }
-                });
+                if ui.button("About  (F1)").clicked() {
+                    self.show_about = true;
+                }
                 ui.separator();
                 ui.colored_label(MUTED, self.status.as_str());
             });
