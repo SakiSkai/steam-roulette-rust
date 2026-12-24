@@ -2,16 +2,18 @@
 
 A random Steam-game launcher for Windows, written in Rust with [egui](https://github.com/emilk/egui)/eframe.
 
-Scans your Steam libraries, lets you spin a random game from your collection, and launches it through Steam. This is a Rust port of the original C# WinForms version, with all known bugs fixed.
+Scans your Steam libraries, lets you spin a random game from your collection, and launches it through Steam.
 
 ## Features
 
 - **Auto-scan on launch** — finds Steam installations via the Windows registry and enumerates owned apps from `appmanifest_*.acf` files in every library.
 - **Spin** — pick a random game from your library and launch it with `steam://run/<appid>`.
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
-- **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm.
+- **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm (Esc or closing it cancels).
+- **Selection-driven cover preview** — selecting a game in either list (Picked or All Games) updates the central cover area.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
-- **Cover art** — cover images are cached in the SQLite database next to the exe.
+- **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
+- **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.
 - **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`rsg_exec.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state.
 
 ## Build
@@ -19,7 +21,7 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 Requires the Rust toolchain (2024 edition, rustc ≥ 1.85) and an MSVC toolchain on Windows (Visual Studio Build Tools).
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 ```
 
 The binary lands at `target\release\rsg_exec.exe`.
@@ -37,17 +39,9 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 | `excluded_games(app_id)` | Right-click exclusions |
 | `preferences(key, value)` | Last spun game and other settings |
 
-## Bug fixes vs. the original C# version
+## Releases
 
-1. Right-click exclude maps lines correctly even when entries wrap.
-2. Double-clicking SPIN can no longer launch two games at once.
-3. Game launching resolves Steam's install path from the registry instead of hardcoded drive letters, and no longer freezes the UI.
-4. Exclusions are persisted to disk.
-5. `appmanifest_*.acf` files are enumerated once, not twice.
-6. No duplicate load/restore of panel state.
-7. State round-trips through typed structures, not label text.
-8. The app is fully portable: one SQLite database (`rsg_exec.db`) next to the exe holds all state instead of `%APPDATA%`; file locks are avoided.
-9. Launch processes don't inherit console windows; scanning is cancellable.
+Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes a new release (`v0.1.0.N`) with a plain `rsg_exec.exe` attached — no installer, just download and run.
 
 ## License
 
