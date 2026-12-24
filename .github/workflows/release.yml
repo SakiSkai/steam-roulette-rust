@@ -76,7 +76,7 @@ jobs:
           $tag = '${{ github.ref_name }}'
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --target '${{ github.sha }}' --title "$tag" --generate-notes
+            gh release create $tag --target '${{ github.sha }}' --title "$tag" --generate-notes --draft=false
           }
           gh release upload $tag dist/* --clobber
 
