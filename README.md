@@ -40,7 +40,7 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 
 | Table | Purpose |
 | --- | --- |
-| `images(app_id, data)` | Cached cover art (JPEG blobs) |
+| `hero_images(app_id, data)` | Cached centre cover art — Steam `library_hero` ultra-wide JPEG blobs |
 | `picked_games(app_id)` | Spin history |
 | `excluded_games(app_id)` | Right-click exclusions |
 | `preferences(key, value)` | Last spun game and other settings |
@@ -48,6 +48,12 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 ## Releases
 
 Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes a new release (`v0.1.0.N`) with a plain `SteamRouletteRust.exe` attached — no installer, just download and run.
+
+## Versioning
+
+Versions are four components (`0.1.0.N`) and are computed dynamically by CI on every push to `main`: the workflow finds the highest existing `v0.1.0.N` git tag, increments it, stamps that version into the exe's Windows version resource, publishes the release, and then writes the resolved version back into `Cargo.toml`/`Cargo.lock` (a `chore(release): … [skip ci]` commit). The git tag history is therefore the single source of truth — version numbers can never drift or be forgotten across pushes.
+
+Local builds read the same value from `Cargo.toml`, so run `git pull` after a release to keep your local exe version in sync. To start a new version series (e.g. `0.2.0`), bump the first three components in `Cargo.toml` by hand; CI picks up the new base automatically.
 
 ## License
 

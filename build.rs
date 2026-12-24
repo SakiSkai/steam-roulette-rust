@@ -1,12 +1,15 @@
 //! Build script: stamps the Windows version resource into the exe and exposes
 //! the effective release version to the code as `SGT_VERSION`.
 //!
-//! No external crates: the version string comes from the `SGT_VERSION` env var
-//! (set by CI to the computed release tag, e.g. 0.1.0.9) or, for local builds,
-//! from the newest git tag (`git describe`). Only if neither exists does it
-//! fall back to the Cargo.toml base version. The VERSIONINFO resource is
-//! compiled with the Windows SDK's rc.exe when present; if it is missing the
-//! build still succeeds (the resource is cosmetic metadata).
+//! No external crates. Version precedence:
+//! 1. `SGT_VERSION` env var (set by CI to the computed release version),
+//! 2. the Cargo.toml package version — CI writes the resolved 4-part version
+//!    back into Cargo.toml after every release, so a `git pull` keeps local
+//!    builds consistent with published releases,
+//! 3. the newest git tag (`git describe`) as a last-resort fallback.
+//! The VERSIONINFO resource is compiled with the Windows SDK's rc.exe when
+//! present; if it is missing the build still succeeds (the resource is cosmetic
+//! metadata).
 
 use std::path::PathBuf;
 
@@ -19,8 +22,13 @@ fn main() {
     let version = std::env::var("SGT_VERSION")
         .ok()
         .map(|v| v.trim().trim_start_matches('v').to_string())
-        .or(git_tag_version())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let pkg = env!("CARGO_PKG_VERSION");
+            (!pkg.is_empty()).then(|| pkg.to_string())
+        })
+        .or_else(git_tag_version)
+        .unwrap_or_else(|| "0.0.0".to_string());
     println!("cargo:rustc-env=SGT_VERSION={version}");
 
     #[cfg(windows)]
@@ -28,7 +36,7 @@ fn main() {
 }
 
 /// Newest git tag without its leading `v`, e.g. `v0.1.0.11` -> `0.1.0.11`.
-/// Used as the version for local builds so the exe metadata matches releases.
+/// Last-resort fallback for local builds when no other version source exists.
 fn git_tag_version() -> Option<String> {
     let out = std::process::Command::new("git")
         .args(["describe", "--tags", "--abbrev=0"])

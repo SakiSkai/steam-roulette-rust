@@ -29,14 +29,35 @@ jobs:
         id: tag
         shell: pwsh
         run: |
-          $base = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $pattern = '^v' + [regex]::Escape($base) + '\.(\d+)$'
+          # Base = first three components of the Cargo.toml version (a human
+          # bumping it starts a fresh 0.x.y.N series). The fourth component is
+          # the highest existing v<base>.N tag + 1, so the git history is the
+          # single source of truth and versions never drift across pushes.
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $parts = $cargo.Split('.')
+          $base = ($parts | Select-Object -First 3) -join '.'
           $highest = 0
           git tag -l "v$base.*" | ForEach-Object {
-            if ($_ -match $pattern) { $n = [int]$Matches[1]; if ($n -gt $highest) { $highest = $n } }
+            if ($_ -match ('^v' + [regex]::Escape($base) + '\.(\d+)$')) {
+              $n = [int]$Matches[1]; if ($n -gt $highest) { $highest = $n }
+            }
           }
-          "tag=v$base.$($highest + 1)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "version=$($base.$($highest + 1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $version = "$base.$($highest + 1)"
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Sync Cargo.toml / Cargo.lock to computed version
+        shell: pwsh
+        run: |
+          # Write the resolved 4-part version into both manifests; the build
+          # uses --locked, so Cargo.lock must agree with Cargo.toml.
+          $v = '${{ steps.tag.outputs.version }}'
+          $toml = Get-Content Cargo.toml -Raw
+          $toml = $toml -replace '(?m)^(version\s*=\s*)"[^"]+"', ('$1"' + $v + '"')
+          Set-Content Cargo.toml $toml -NoNewline
+          $lock = Get-Content Cargo.lock -Raw
+          $lock = $lock -replace '(name = "rsg_exec"\r?\nversion = )"[^"]+"', ('$1"' + $v + '"')
+          Set-Content Cargo.lock $lock -NoNewline
 
       - name: Build release binary
         env:
@@ -49,6 +70,19 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/SteamRouletteRust.exe dist/SteamRouletteRust.exe
 
+      - name: Audit exe version metadata
+        shell: pwsh
+        run: |
+          # Fail the release if the stamped exe version resource disagrees with
+          # the computed version (digits-only comparison, locale-proof).
+          $expected = '${{ steps.tag.outputs.version }}' -replace '\D', ''
+          $actual = (Get-Item dist/SteamRouletteRust.exe).VersionInfo.FileVersion
+          $actualDigits = "$actual" -replace '\D', ''
+          if ($actualDigits -ne $expected) {
+            throw "exe FileVersion '$actual' does not match computed version '${{ steps.tag.outputs.version }}'"
+          }
+          Write-Output "exe FileVersion verified: $actual"
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -58,3 +92,26 @@ jobs:
             --target "${{ github.sha }}" `
             --title "${{ steps.tag.outputs.tag }}" `
             --generate-notes
+
+      - name: Write version back to main
+        # Cosmetic consistency write-back: the release is already published at
+        # this point, so never fail the job over this. [skip ci] prevents the
+        # write-back commit from triggering another release run.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          if (git diff --cached --quiet) {
+            Write-Output "manifests already at ${{ steps.tag.outputs.version }}; nothing to write back"
+            exit 0
+          }
+          git commit -m "chore(release): v${{ steps.tag.outputs.version }} [skip ci]"
+          for ($i = 1; $i -le 5; $i++) {
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds (5 * $i)
+            git fetch origin main
+            git rebase origin/main
+          }

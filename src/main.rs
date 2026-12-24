@@ -127,6 +127,9 @@ struct RsgApp {
     cover_app_id: Option<i64>,
     cover_ready: Arc<AtomicBool>,
     cover_tex: Option<egui::TextureHandle>,
+    /// Source aspect ratio (width / height) of the current cover art —
+    /// used to size the image widget exactly, so nothing is stretched.
+    cover_aspect: f32,
     /// Spin awaiting user confirmation (confirm modal); None when idle.
     confirm_pick: Option<SteamGame>,
     token_active: bool,
@@ -189,6 +192,7 @@ impl RsgApp {
             cover_app_id: None,
             cover_ready: Arc::new(AtomicBool::new(false)),
             cover_tex: None,
+            cover_aspect: 3840.0 / 1250.0, // library_hero.jpg default (~3.07:1)
             confirm_pick: None,
             token_active: false,
             name_cache: HashMap::new(),
@@ -282,6 +286,7 @@ impl RsgApp {
             [rgba.width() as usize, rgba.height() as usize],
             rgba.as_raw(),
         );
+        self.cover_aspect = (rgba.width() as f32 / rgba.height().max(1) as f32).max(0.01);
         self.cover_tex = Some(ctx.load_texture("cover", col, egui::TextureOptions::LINEAR));
         self.token_active = false;
     }
@@ -894,16 +899,19 @@ impl eframe::App for RsgApp {
             let avail = ui.available_size();
             ui.vertical_centered(|ui| {
                 if let Some(tex) = self.cover_tex.as_ref() {
-                    // Ultra-wide library-hero art: fills the stage width,
-                    // aspect preserved (typically ~3:1, fits 4:3 neatly).
+                    // Fit inside the stage WITHOUT stretching: the display
+                    // size is computed from the art's true aspect ratio
+                    // (library_hero.jpg is ~3.07:1 ultra-wide).
+                    let aspect = self.cover_aspect;
+                    let max_w = avail.x;
                     let max_h = (avail.y - 90.0).max(80.0);
+                    let mut size = egui::vec2(max_w, max_w / aspect);
+                    if size.y > max_h {
+                        size = egui::vec2(max_h * aspect, max_h);
+                    }
                     ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(
-                            tex.id(),
-                            egui::vec2(avail.x, max_h),
-                        ))
-                        .maintain_aspect_ratio(true)
-                        .max_size(egui::vec2(avail.x, avail.y)),
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                            .max_size(size),
                     );
                 } else {
                     ui.add_space(60.0);
@@ -992,13 +1000,12 @@ impl eframe::App for RsgApp {
                     ui.colored_label(MUTED, format!("AppID: {}", pick.app_id));
                     ui.add_space(8.0);
                     if let Some(tex) = self.cover_tex.as_ref() {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::new(
-                                tex.id(),
-                                egui::vec2(320.0, 150.0),
-                            ))
-                            .maintain_aspect_ratio(true),
-                        );
+                        let w = 320.0;
+                        let h = w / self.cover_aspect;
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(w, h),
+                        )));
                     } else {
                         ui.add_space(70.0);
                         ui.colored_label(MUTED, "Loading cover art...");
