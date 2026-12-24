@@ -1,0 +1,82 @@
+# Manual recovery: rebuild the Windows executable for an existing release tag
+# and re-upload its assets (exe + SHA-256). Use when a release was published
+# without assets, or an asset upload/attestation failed.
+name: Rebuild release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to (re)build assets for, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rebuild:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Verify the tag and its GitHub Release exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = '${{ inputs.tag }}'
+          if (-not ($tag -match '^v\d+\.\d+\.\d+$')) {
+            throw "tag '$tag' is not in vMAJOR.MINOR.PATCH form"
+          }
+          git fetch --tags --force
+          $tagSha = (git rev-list -n 1 $tag).Trim()
+          Write-Output "tag $tag resolves to $tagSha"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "no GitHub Release exists for tag $tag; create it first (gh release create $tag --target $tagSha)"
+          }
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+
+      - name: Build optimized Windows x64 executable
+        run: cargo build --release --locked
+
+      - name: Stage assets, audit version, checksum
+        shell: pwsh
+        run: |
+          $v = '${{ inputs.tag }}' -replace '^v', ''
+          $toml = Get-Content Cargo.toml -Raw
+          $m = [regex]::Match($toml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $m.Success -or $m.Groups[1].Value -ne $v) {
+            throw "tag version '$v' does not match Cargo.toml version '$($m.Groups[1].Value)'"
+          }
+          $fi = (Get-Item 'target/release/SteamRouletteRust.exe').VersionInfo
+          if (("$($fi.FileVersion)" -replace '\D', '') -ne ($v -replace '\D', '')) {
+            throw "exe FileVersion '$($fi.FileVersion)' != tag version '$v'"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item 'target/release/SteamRouletteRust.exe' "dist/SteamRouletteRust_$v.exe"
+          $hash = (Get-FileHash "dist/SteamRouletteRust_$v.exe" -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText("dist/SteamRouletteRust_$v.exe.sha256", "$hash  SteamRouletteRust_$v.exe`n")
+          Write-Output "sha256: $hash"
+
+      - name: Upload assets to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release upload '${{ inputs.tag }}' dist/* --clobber
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/SteamRouletteRust_*.exe

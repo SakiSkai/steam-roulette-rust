@@ -1,0 +1,94 @@
+# Development channel: every push to main (and every PR targeting main) runs
+# format/clippy/tests and produces an optimized Windows x64 dev artifact.
+# No GitHub Release is ever created here — dev builds live only as workflow
+# artifacts (14-day retention).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Queue concurrent runs instead of cancelling them, so no push-to-main build
+# is silently dropped.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+
+  dev-build:
+    name: Windows dev build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+
+      - name: Resolve product version (Cargo.toml is the single source)
+        id: ver
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $m = [regex]::Match($toml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw "could not read package version from Cargo.toml" }
+          $version = $m.Groups[1].Value
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build optimized Windows x64 executable
+        run: cargo build --release --locked
+
+      - name: Stage dev artifact
+        shell: pwsh
+        run: |
+          $src = 'target/release/SteamRouletteRust.exe'
+          if (-not (Test-Path $src)) { throw "build did not produce $src" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = "dist/SteamRouletteRust_${{ steps.ver.outputs.version }}-dev-${{ steps.ver.outputs.sha }}.exe"
+          Copy-Item $src $exe
+          $size = (Get-Item $exe).Length
+          if ($size -le 0) { throw "staged artifact is empty" }
+          Write-Output "staged $exe ($size bytes)"
+
+      - name: Audit embedded exe version resource
+        shell: pwsh
+        run: |
+          $expected = '${{ steps.ver.outputs.version }}' -replace '\D', ''
+          $actual = (Get-Item "dist/SteamRouletteRust_${{ steps.ver.outputs.version }}-dev-${{ steps.ver.outputs.sha }}.exe").VersionInfo.FileVersion
+          $actualDigits = "$actual" -replace '\D', ''
+          if ($actualDigits -ne $expected) {
+            throw "exe FileVersion '$actual' does not match Cargo.toml version '$expected'"
+          }
+          Write-Output "exe FileVersion verified: $actual"
+
+      - name: Upload dev artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SteamRouletteRust-dev-${{ github.sha }}
+          path: dist/*.exe
+          retention-days: 14
+          if-no-files-found: error

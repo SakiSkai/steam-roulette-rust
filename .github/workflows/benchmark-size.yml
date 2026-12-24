@@ -1,0 +1,242 @@
+# One-time (repeatable) release-profile optimization benchmark.
+#
+# Measures real executable size and build time for several [profile.release]
+# configurations on the same GitHub-hosted Windows x64 runner image, so the
+# shipping profile in Cargo.toml is chosen on data rather than guesswork.
+#
+# Nothing here edits Cargo.toml: each matrix leg overrides the release profile
+# with CARGO_PROFILE_RELEASE_* environment variables, which Cargo applies on top
+# of the manifest. The winning configuration is then written into Cargo.toml.
+#
+# The `configs` input is a JSON array of objects with these keys (all optional
+# except `name`): name, optLevel, lto, codegenUnits, strip, panic.
+name: Benchmark binary size
+
+on:
+  workflow_dispatch:
+    inputs:
+      configs:
+        description: 'JSON array of release-profile overrides to benchmark'
+        type: string
+        default: |
+          [
+            {"name": "opt-level-z-fat-lto",  "optLevel": "z", "lto": "fat",  "codegenUnits": "1"},
+            {"name": "opt-level-1-fat-lto",  "optLevel": "1", "lto": "fat",  "codegenUnits": "1"},
+            {"name": "opt-level-3-fat-lto",  "optLevel": "3", "lto": "fat",  "codegenUnits": "1"},
+            {"name": "opt-level-3-thin-lto", "optLevel": "3", "lto": "thin", "codegenUnits": "1"},
+            {"name": "opt-level-s-thin-lto", "optLevel": "s", "lto": "thin", "codegenUnits": "1"}
+          ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-size-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate matrix
+    runs-on: windows-latest
+    outputs:
+      configs: ${{ steps.build.outputs.configs }}
+    steps:
+      - id: build
+        shell: pwsh
+        env:
+          RAW_CONFIGS: ${{ github.event.inputs.configs }}
+        run: |
+          # Validate the supplied JSON before spending runner minutes on it.
+          try { $parsed = $env:RAW_CONFIGS | ConvertFrom-Json }
+          catch { throw "configs input is not valid JSON: $($_.Exception.Message)" }
+          if (-not $parsed -or @($parsed).Count -eq 0) { throw "configs input is empty" }
+
+          $optLevels = @('0', '1', '2', '3', 's', 'z')
+          $ltoValues = @('false', 'true', 'off', 'thin', 'fat')
+          $bools     = @('true', 'false')
+
+          foreach ($c in @($parsed)) {
+            if (-not "$($c.name)") { throw "every config needs a 'name'" }
+            if ("$($c.optLevel)" -and $optLevels -notcontains "$($c.optLevel)") {
+              throw "config '$($c.name)' has invalid optLevel '$($c.optLevel)'"
+            }
+            if ("$($c.lto)" -and $ltoValues -notcontains "$($c.lto)") {
+              throw "config '$($c.name)' has invalid lto '$($c.lto)'"
+            }
+            if ("$($c.strip)" -and $bools -notcontains "$($c.strip)") {
+              throw "config '$($c.name)' has invalid strip '$($c.strip)'"
+            }
+            if ("$($c.panic)" -and ($bools + @('unwind', 'abort')) -notcontains "$($c.panic)") {
+              throw "config '$($c.name)' has invalid panic '$($c.panic)'"
+            }
+          }
+
+          $names = @($parsed) | ForEach-Object { "$($_.name)" }
+          $dupe = $names | Group-Object | Where-Object { $_.Count -gt 1 }
+          if ($dupe) { throw "duplicate config names: $($dupe.Name -join ', ')" }
+
+          $json = ($parsed | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join ','
+          "configs=[$json]" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "prepared @($parsed).Count config(s): $($names -join ' | ')"
+
+  bench:
+    name: ${{ matrix.cfg.name }}
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        cfg: ${{ fromJSON(needs.prepare.outputs.configs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+
+      - name: Record toolchain and runner
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo -V
+          Write-Output "runner: $env:RUNNER_OS on $env:RUNNER_ARCH"
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, OSArchitecture, TotalVisibleMemorySize | Format-List
+
+      - name: Build release binary (profile via CARGO_PROFILE_RELEASE_* overrides)
+        shell: pwsh
+        run: |
+          # Cargo reads CARGO_PROFILE_RELEASE_<KEY> and applies it over the
+          # [profile.release] table in Cargo.toml. Unset keys keep the manifest
+          # value, which is exactly what we want to measure in isolation.
+          $env:CARGO_PROFILE_RELEASE_OPT_LEVEL     = '${{ matrix.cfg.optLevel }}'
+          $env:CARGO_PROFILE_RELEASE_LTO           = '${{ matrix.cfg.lto }}'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '${{ matrix.cfg.codegenUnits }}'
+          $env:CARGO_PROFILE_RELEASE_STRIP         = '${{ matrix.cfg.strip }}'
+          $env:CARGO_PROFILE_RELEASE_PANIC         = '${{ matrix.cfg.panic }}'
+
+          Write-Output ("profile overrides: opt-level='{0}' lto='{1}' codegen-units='{2}' strip='{3}' panic='{4}'" -f `
+            $env:CARGO_PROFILE_RELEASE_OPT_LEVEL, $env:CARGO_PROFILE_RELEASE_LTO, `
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS, $env:CARGO_PROFILE_RELEASE_STRIP, `
+            $env:CARGO_PROFILE_RELEASE_PANIC)
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo build --release --locked 2>&1 | Tee-Object -FilePath build.log
+          $sw.Stop()
+          $buildSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+
+          if (-not (Test-Path 'target/release/SteamRouletteRust.exe')) {
+            Get-Content build.log -Tail 60
+            throw "build did not produce target/release/SteamRouletteRust.exe"
+          }
+
+          $exe  = Get-Item 'target/release/SteamRouletteRust.exe'
+          $size = $exe.Length
+          if ($size -le 0) { throw "built executable is empty" }
+
+          $result = [ordered]@{
+            name          = '${{ matrix.cfg.name }}'
+            opt_level     = $env:CARGO_PROFILE_RELEASE_OPT_LEVEL
+            lto           = $env:CARGO_PROFILE_RELEASE_LTO
+            codegen_units = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+            strip         = $env:CARGO_PROFILE_RELEASE_STRIP
+            panic         = $env:CARGO_PROFILE_RELEASE_PANIC
+            exe_bytes     = $size
+            exe_mib       = [math]::Round($size / 1MB, 3)
+            build_seconds = $buildSeconds
+            rustc         = (rustc -V | Out-String).Trim()
+          }
+          ($result | ConvertTo-Json -Compress) | Out-File -FilePath result.json -Encoding utf8
+          Write-Output "RESULT $($result | ConvertTo-Json -Compress)"
+
+      - name: Audit PE imports and embedded version resource
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'target/release/SteamRouletteRust.exe').Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $text  = [System.Text.Encoding]::ASCII.GetString($bytes)
+
+          # Dependency-free scan for import-table DLL names. A shipped build should
+          # reference only OS-shipped DLLs; anything else would be a hidden runtime
+          # dependency users would have to install.
+          $dlls = @([regex]::Matches($text, '\b[A-Za-z][A-Za-z0-9_\-]{2,}\.dll\b') |
+                    ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique)
+
+          [ordered]@{
+            config        = '${{ matrix.cfg.name }}'
+            exe_bytes     = (Get-Item $exe).Length
+            dll_refs      = $dlls
+            file_version  = (Get-Item $exe).VersionInfo.FileVersion
+            product       = (Get-Item $exe).VersionInfo.ProductVersion
+            description   = (Get-Item $exe).VersionInfo.FileDescription
+          } | ConvertTo-Json -Compress | Out-File -FilePath audit.json -Encoding utf8
+          Write-Output "DLL references found: $($dlls -join ', ')"
+          Write-Output "FileVersion: $((Get-Item $exe).VersionInfo.FileVersion)"
+
+      - name: Smoke-run the GUI binary
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = (Resolve-Path 'target/release/SteamRouletteRust.exe').Path
+          $p = Start-Process -FilePath $exe -PassThru
+          if (-not $p.WaitForExit(15000)) {
+            Write-Output "GUI still running after 15s (expected for an interactive app); killing it."
+            $p.Kill()
+            '{ "smoke": "launched-and-stayed-alive" }' | Out-File -FilePath smoke.json -Encoding utf8
+            exit 0
+          }
+          "exit code after $($p.ExitCode)" | Out-File -FilePath smoke.json -Encoding utf8
+          Write-Output "process exited with code $($p.ExitCode)"
+
+      - name: Upload benchmark result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.cfg.name }}
+          path: |
+            result.json
+            audit.json
+            smoke.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  summary:
+    name: Rank configs
+    needs: [prepare, bench]
+    if: always()
+    runs-on: windows-latest
+    steps:
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: bench-*
+          path: results
+
+      - name: Write ranking to the job summary
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path results -Recurse -Filter result.json -ErrorAction SilentlyContinue)
+          if ($files.Count -eq 0) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "No benchmark results were produced (all legs failed or were skipped)."
+            exit 0
+          }
+
+          $rows = foreach ($f in $files) { Get-Content $f.FullName -Raw | ConvertFrom-Json }
+          $sorted = @($rows | Sort-Object exe_bytes)
+
+          $lines = @(
+            '## Release profile ranking (smallest first)', '',
+            '| Config | opt-level | lto | codegen-units | strip | panic | Exe (MiB) | Build (s) |',
+            '|---|---|---|---|---|---|---|---|')
+          foreach ($r in $sorted) {
+            $lines += "| $($r.name) | $($r.opt_level) | $($r.lto) | $($r.codegen_units) | $($r.strip) | $($r.panic) | $($r.exe_mib) | $($r.build_seconds) |"
+          }
+          $lines += ''
+          $lines += "Smallest executable: **$($sorted[0].name)** at $($sorted[0].exe_mib) MiB."
+          $lines += ''
+          $lines += 'Write the winning values into `[profile.release]` in `Cargo.toml`, then run `cargo build --release --locked` locally to confirm.'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`r`n")
+          Write-Output ($lines -join "`n")

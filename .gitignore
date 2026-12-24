@@ -13,3 +13,5 @@ Thumbs.db
 *.db-journal
 *.db-wal
 *.db-shm
+# CI release-asset staging directory
+/dist/
