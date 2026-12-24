@@ -112,11 +112,16 @@ jobs:
           # Cargo reads CARGO_PROFILE_RELEASE_<KEY> and applies it over the
           # [profile.release] table in Cargo.toml. Unset keys keep the manifest
           # value, which is exactly what we want to measure in isolation.
+          # Empty overrides must be REMOVED, not set to an empty string: Cargo
+          # rejects CARGO_PROFILE_RELEASE_* env vars whose value is "".
           $env:CARGO_PROFILE_RELEASE_OPT_LEVEL     = '${{ matrix.cfg.optLevel }}'
           $env:CARGO_PROFILE_RELEASE_LTO           = '${{ matrix.cfg.lto }}'
           $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '${{ matrix.cfg.codegenUnits }}'
           $env:CARGO_PROFILE_RELEASE_STRIP         = '${{ matrix.cfg.strip }}'
           $env:CARGO_PROFILE_RELEASE_PANIC         = '${{ matrix.cfg.panic }}'
+          Get-ChildItem Env: |
+            Where-Object { $_.Name -like 'CARGO_PROFILE_RELEASE_*' -and [string]::IsNullOrEmpty($_.Value) } |
+            ForEach-Object { Remove-Item -Path $_.Name }
 
           Write-Output ("profile overrides: opt-level='{0}' lto='{1}' codegen-units='{2}' strip='{3}' panic='{4}'" -f `
             $env:CARGO_PROFILE_RELEASE_OPT_LEVEL, $env:CARGO_PROFILE_RELEASE_LTO, `
