@@ -1,11 +1,11 @@
-// RSG_EXEC — Rust port of the Steam Random Game Selector ("Steam Roulette").
+// Steam Roulette (Rust) — random Steam game launcher ("Steam Roulette").
 //
 // Behaviour mirrors the C# original (auto-scan on launch, picked-games history,
 // recent-apps filter, cover art, exclusions), with the audit bugs fixed:
 //   * SPIN re-entrancy guard (double-click can no longer launch two games)
 //   * launch uses registry-discovered Steam root + sleep on a background thread
 //   * exclusions persist across runs (C# kept them in memory only)
-//   * fully portable: one SQLite database (rsg_exec.db) next to the exe holds
+//   * fully portable: one SQLite database (SteamRouletteRust.db) next to the exe holds
 //     everything — images, spin history, exclusions, last winner
 //   * right-click exclusion carries the app id directly (no wrapped-line mapping bugs)
 
@@ -99,6 +99,7 @@ struct RsgApp {
     busy: bool,
     need_autoscan: bool,
     show_paths_window: bool,
+    show_about: bool,
     /// Current pick, shown as the big game-name / AppID labels (C# panelGameArea).
     cur_name: String,
     cur_app_id: i64,
@@ -126,6 +127,7 @@ impl RsgApp {
             busy: false,
             need_autoscan: true,
             show_paths_window: false,
+            show_about: false,
             cur_name: String::new(),
             cur_app_id: 0,
             cover_app_id: None,
@@ -346,13 +348,24 @@ impl eframe::App for RsgApp {
             self.rescan();
         }
 
+        // Keyboard shortcuts: R / F5 re-scan, F1 opens About. The app has no
+        // text input fields, so global key handling is safe.
+        let want_rescan = root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
+        let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
+        if want_rescan {
+            self.rescan();
+        }
+        if want_about {
+            self.show_about = true;
+        }
+
         let mut pending_toggle: Option<i64> = None;
 
-        // Menu bar (mirrors the C# MenuStrip).
+        // Menu bar with the status line merged into the same strip.
         egui::Panel::top("menu").show(root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Scan", |ui| {
-                    if ui.button("Re-scan Libraries").clicked() {
+                    if ui.button("Re-scan Libraries  (R / F5)").clicked() {
                         self.rescan();
                         ui.close();
                     }
@@ -362,17 +375,14 @@ impl eframe::App for RsgApp {
                     }
                 });
                 ui.menu_button("Help", |ui| {
-                    ui.label("RSG_EXEC — Rust port of Steam Random Game Selector");
-                    ui.separator();
-                    ui.label("Left-click: select game. Right-click: toggle exclusion.");
-                    ui.label("State: portable - saved next to the .exe");
+                    if ui.button("About  (F1)").clicked() {
+                        self.show_about = true;
+                        ui.close();
+                    }
                 });
+                ui.separator();
+                ui.colored_label(MUTED, self.status.as_str());
             });
-        });
-
-        // Status bar (C# lblStatus docks under the menu strip).
-        egui::Panel::top("status").show(root, |ui| {
-            ui.colored_label(MUTED, self.status.as_str());
         });
 
         // --- bottom: the two game lists side by side (C# gameListLayout:
@@ -521,6 +531,27 @@ impl eframe::App for RsgApp {
                     });
                 self.show_paths_window = open;
             }
+        }
+
+        // About window (Help menu / F1).
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("About")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_size((380.0, 0.0))
+                .show(root.ctx(), |ui| {
+                    ui.heading("Steam Roulette");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.separator();
+                    ui.label("A random Steam game launcher.");
+                    ui.label(format!("State file: {}", store::db_path().display()));
+                    if ui.link("GitHub repository").clicked() {
+                        let _ = open::that("https://github.com/SakiSkai/steam-roulette-rust");
+                    }
+                });
+            self.show_about = open;
         }
 
         // Spin confirmation prompt — the game is only launched after the user

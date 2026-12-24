@@ -1,5 +1,5 @@
 // Portable persistence for Steam Roulette, backed by a single SQLite database
-// that sits next to the .exe (`rsg_exec.db`). The file is created on first
+// that sits next to the .exe (`SteamRouletteRust.db`). The file is created on first
 // launch if it does not exist; the app never touches %APPDATA%.
 //
 // Tables:
@@ -166,12 +166,17 @@ impl Store {
 }
 
 /// The database file lives next to the running .exe — the app's portable home.
-fn db_path() -> PathBuf {
-    match std::env::current_exe() {
-        Ok(exe) => exe
-            .parent()
-            .map(|dir| dir.join("rsg_exec.db"))
-            .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette").join("rsg_exec.db")),
-        Err(_) => std::env::temp_dir().join("SteamRoulette").join("rsg_exec.db"),
+/// A legacy `rsg_exec.db` next to the exe is migrated (renamed) on first launch.
+pub fn db_path() -> PathBuf {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette"));
+    std::fs::create_dir_all(&dir).ok();
+    let current = dir.join("SteamRouletteRust.db");
+    let legacy = dir.join("rsg_exec.db");
+    if legacy.exists() && !current.exists() && std::fs::rename(&legacy, &current).is_err() {
+        return legacy; // rename failed (e.g. locked by another copy); keep using the legacy file
     }
+    current
 }

@@ -14,7 +14,7 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
 - **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.
-- **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`rsg_exec.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state.
+- **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`SteamRouletteRust.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state. A legacy `rsg_exec.db` is migrated automatically on first launch.
 
 ## Build
 
@@ -29,7 +29,7 @@ The binary lands at `target\release\SteamRouletteRust.exe`.
 ## Data locations
 
 The app is completely portable: it creates and uses a single SQLite database,
-`rsg_exec.db`, next to the `.exe` (created on first launch if missing).
+`SteamRouletteRust.db`, next to the `.exe` (created on first launch if missing).
 Copy the exe + db to a USB stick or another PC and your state travels with it.
 
 | Table | Purpose |

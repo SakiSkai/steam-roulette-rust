@@ -3,7 +3,7 @@
 //
 // Audit fixes baked in vs. the C# original:
 //  - Bytes are decoded fully into memory; no Image.FromFile-style file locks.
-//  - Nothing is written to %APPDATA%; the portable rsg_exec.db next to the
+//  - Nothing is written to %APPDATA%; the portable SteamRouletteRust.db next to the
 //    exe is the only cache.
 //  - One shared ureq agent per process (TLS/connection reuse), built lazily.
 
