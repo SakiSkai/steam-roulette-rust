@@ -113,12 +113,15 @@ fn fetch_square_banner(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
     let side = img.width().min(img.height()).max(1);
     let x = (img.width() - side) / 2;
     let y = (img.height() - side) / 2;
-    let sq = img
-        .crop_imm(x, y, side, side)
-        .resize_exact(S, S, image::imageops::FilterType::Triangle);
+    let sq =
+        img.crop_imm(x, y, side, side)
+            .resize_exact(S, S, image::imageops::FilterType::Triangle);
     let mut buf = Vec::new();
-    sq.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
-        .ok()?;
+    sq.write_to(
+        &mut std::io::Cursor::new(&mut buf),
+        image::ImageFormat::Jpeg,
+    )
+    .ok()?;
     if buf.is_empty() {
         return None;
     }
@@ -131,9 +134,8 @@ fn fetch_square_banner(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
 /// (`library_hero.jpg`, typically 3840×1250 — the centre-stage art of the
 /// 4:3 redesign). Best-effort: `None` means "show no cover".
 pub fn fetch_hero_bytes(app_id: i64) -> Option<Vec<u8>> {
-    let url = format!(
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
-    );
+    let url =
+        format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg");
     let bytes = agent()
         .get(&url)
         .call()
@@ -146,9 +148,9 @@ pub fn fetch_hero_bytes(app_id: i64) -> Option<Vec<u8>> {
 }
 
 /// Fetches the current version from GitHub: the tag of the newest release.
-/// Release tags are `build-<N>` (current scheme) or legacy `v<semver>`;
-/// both map to the dotted version shown in the UI. Best-effort: `None`
-/// means "keep the compile-time version".
+/// Release tags are `vMAJOR.MINOR.PATCH` (managed by release-please from
+/// Conventional Commits); the leading `v` is stripped for display.
+/// Best-effort: `None` means "keep the compile-time version".
 pub fn fetch_latest_version() -> Option<String> {
     let bytes = agent()
         .get("https://api.github.com/repos/SakiSkai/steam-roulette-rust/releases/latest")
@@ -163,7 +165,7 @@ pub fn fetch_latest_version() -> Option<String> {
 }
 
 /// Maps a release tag to the version string shown in the UI:
-/// `build-23` -> `0.1.0.23`, legacy `v0.1.0.18` -> `0.1.0.18`.
+/// `v0.1.0` -> `0.1.0`. Legacy `build-<N>` tags map to `0.1.0.<N>`.
 fn display_version(tag: &str) -> String {
     let t = tag.trim_start_matches('v');
     match t.strip_prefix("build-") {

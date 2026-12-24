@@ -17,11 +17,11 @@ mod store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use eframe::egui;
 use engine::SteamGame;
@@ -201,7 +201,8 @@ impl RsgApp {
         // Text labels must not swallow clicks: egui's default style makes
         // Labels selectable, so a click on a game's name was consumed by the
         // label instead of reaching the row's Sense::click() underneath.
-        cc.egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
+        cc.egui_ctx
+            .all_styles_mut(|style| style.interaction.selectable_labels = false);
         install_cjk_fallback_fonts(&cc.egui_ctx);
         let mut app = Self {
             store: Store::open(),
@@ -267,13 +268,14 @@ impl RsgApp {
     }
 
     fn restore_last_spin(&mut self) {
-        if let Some(state) = self.store.load_panel_state() {
-            if state.app_id > 0 && !state.game_name.trim().is_empty() {
-                self.cur_name = state.game_name.clone();
-                self.cur_app_id = state.app_id;
-                self.set_cover_request(state.app_id);
-                self.status = format!("Last spin: {} (app {})", state.game_name, state.app_id);
-            }
+        if let Some(state) = self.store.load_panel_state()
+            && state.app_id > 0
+            && !state.game_name.trim().is_empty()
+        {
+            self.cur_name = state.game_name.clone();
+            self.cur_app_id = state.app_id;
+            self.set_cover_request(state.app_id);
+            self.status = format!("Last spin: {} (app {})", state.game_name, state.app_id);
         }
     }
 
@@ -323,9 +325,15 @@ impl RsgApp {
         if !self.token_active || !self.cover_ready.load(Ordering::Relaxed) {
             return;
         }
-        let Some(app_id) = self.cover_app_id else { return };
-        let Some(bytes) = self.store.load_hero(app_id) else { return };
-        let Ok(img) = image::load_from_memory(&bytes) else { return };
+        let Some(app_id) = self.cover_app_id else {
+            return;
+        };
+        let Some(bytes) = self.store.load_hero(app_id) else {
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            return;
+        };
         let rgba = img.to_rgba8();
         let col = egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
@@ -340,7 +348,7 @@ impl RsgApp {
     /// OrdinalIgnoreCase sort. Called after any bulk name change so entries
     /// never sit at a stale placeholder position.
     fn sort_games(&mut self) {
-        self.games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.games.sort_by_key(|a| a.name.to_lowercase());
     }
 
     fn rescan(&mut self) {
@@ -357,10 +365,10 @@ impl RsgApp {
                 // Startup name override: prefer stored official names where the
                 // manifest produced a placeholder.
                 for g in &mut self.games {
-                    if is_placeholder_name(&g.name) {
-                        if let Some(n) = self.name_cache.get(&g.app_id) {
-                            g.name = n.clone();
-                        }
+                    if is_placeholder_name(&g.name)
+                        && let Some(n) = self.name_cache.get(&g.app_id)
+                    {
+                        g.name = n.clone();
                     }
                 }
                 // Name overrides may have changed alphabetical positions; sort
@@ -458,10 +466,10 @@ impl RsgApp {
             .spawn(move || {
                 for id in ids {
                     std::thread::sleep(Duration::from_millis(750));
-                    if let Some(name) = cover::fetch_app_name(id) {
-                        if tx.send((id, name)).is_err() {
-                            break; // UI gone
-                        }
+                    if let Some(name) = cover::fetch_app_name(id)
+                        && tx.send((id, name)).is_err()
+                    {
+                        break; // UI gone
                     }
                 }
             })
@@ -545,10 +553,10 @@ impl RsgApp {
                         waited += 1;
                     }
                     std::thread::sleep(Duration::from_millis(400));
-                    if let Some((jpeg, rgba, w, h)) = cover::fetch_icon_bytes(id) {
-                        if tx.send((id, Some(jpeg), rgba, w, h)).is_err() {
-                            break; // UI gone
-                        }
+                    if let Some((jpeg, rgba, w, h)) = cover::fetch_icon_bytes(id)
+                        && tx.send((id, Some(jpeg), rgba, w, h)).is_err()
+                    {
+                        break; // UI gone
                     }
                 }
             })
@@ -632,7 +640,10 @@ impl RsgApp {
             .filter(|g| !self.excluded.contains(&g.app_id) && !recent.contains(&g.app_id))
             .collect();
         if pool.is_empty() {
-            self.status = format!("No eligible games! All {} excluded/recent.", self.games.len());
+            self.status = format!(
+                "No eligible games! All {} excluded/recent.",
+                self.games.len()
+            );
             return;
         }
         // Avoid repeating the previous pick when possible.
@@ -685,7 +696,9 @@ impl RsgApp {
         });
         match engine::launch_game(pick.app_id) {
             Ok(()) => self.status = format!("Launching {}...", pick.name),
-            Err(e) => self.status = format!("Failed to launch {}. Is Steam running? ({e})", pick.name),
+            Err(e) => {
+                self.status = format!("Failed to launch {}. Is Steam running? ({e})", pick.name)
+            }
         }
     }
 }
@@ -702,6 +715,10 @@ fn make_placeholder_texture(ctx: &egui::Context) -> egui::TextureHandle {
     ctx.load_texture("icon_placeholder", col, egui::TextureOptions::LINEAR)
 }
 
+// Eight genuinely distinct inputs (title, data, colour, two pieces of mutable
+// selection state, two texture sources, scroll flag) for one egui panel helper;
+// bundling them into a struct would only move the same eight fields around.
+#[allow(clippy::too_many_arguments)]
 fn list_panel(
     ui: &mut egui::Ui,
     title: &str,
@@ -724,63 +741,70 @@ fn list_panel(
     // and always scrollable — C# lists never scrolled without one.
     egui::ScrollArea::vertical()
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        .id_salt(if accent == PICKED_ORANGE { "picked_scroll" } else { "all_scroll" })
+        .id_salt(if accent == PICKED_ORANGE {
+            "picked_scroll"
+        } else {
+            "all_scroll"
+        })
         .show(ui, |ui| {
-        for (i, row) in rows.iter().enumerate() {
-            let selected = *sel == Some(i);
-            // Dense full-width row, Steam-client style: logo capsule + name.
-            // The whole row responds to click / right-click.
-            let (rect, resp) = ui.allocate_at_least(
-                egui::vec2(ui.available_width(), ROW_H),
-                egui::Sense::click(),
-            );
-            if selected {
-                ui.painter().rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
-                ui.painter().rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
-                    egui::StrokeKind::Inside,
+            for (i, row) in rows.iter().enumerate() {
+                let selected = *sel == Some(i);
+                // Dense full-width row, Steam-client style: logo capsule + name.
+                // The whole row responds to click / right-click.
+                let (rect, resp) = ui.allocate_at_least(
+                    egui::vec2(ui.available_width(), ROW_H),
+                    egui::Sense::click(),
                 );
-            } else if resp.hovered() {
-                ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-            }
-            if scroll_sel && selected {
-                resp.scroll_to_me(None);
-            }
-            if resp.clicked() {
-                *sel = Some(i);
-            }
-            if resp.secondary_clicked() {
-                *pending = Some(row.app_id);
-            }
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            child.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    // Row logo (square Steam clienticon); the embedded
-                    // placeholder stands in until it arrives / if fetch fails.
-                    let tex = textures.get(&row.app_id).unwrap_or(placeholder);
-                    ui.add(
-                        egui::Image::from_texture(tex)
-                            .max_size(egui::vec2(44.0, ROW_H - 6.0)),
+                if selected {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                        egui::StrokeKind::Inside,
                     );
-                    ui.add_space(6.0);
-                    let text = egui::RichText::new(row.display.clone());
-                    // Unresolved placeholder names ("AppID 362890", empty,
-                    // mojibake) and user-excluded entries stand out in red
-                    // bold until the backfill replaces them / unexclusion.
-                    let text = if is_placeholder_name(&row.display) || row.display.contains("[EXCLUDED]") {
-                        text.color(PLACEHOLDER_RED).strong()
-                    } else if selected {
-                        text.strong()
-                    } else {
-                        text
-                    };
-                    ui.label(text);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                if scroll_sel && selected {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    *sel = Some(i);
+                }
+                if resp.secondary_clicked() {
+                    *pending = Some(row.app_id);
+                }
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                child.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        // Row logo (square Steam clienticon); the embedded
+                        // placeholder stands in until it arrives / if fetch fails.
+                        let tex = textures.get(&row.app_id).unwrap_or(placeholder);
+                        ui.add(
+                            egui::Image::from_texture(tex).max_size(egui::vec2(44.0, ROW_H - 6.0)),
+                        );
+                        ui.add_space(6.0);
+                        let text = egui::RichText::new(row.display.clone());
+                        // Unresolved placeholder names ("AppID 362890", empty,
+                        // mojibake) and user-excluded entries stand out in red
+                        // bold until the backfill replaces them / unexclusion.
+                        let text = if is_placeholder_name(&row.display)
+                            || row.display.contains("[EXCLUDED]")
+                        {
+                            text.color(PLACEHOLDER_RED).strong()
+                        } else if selected {
+                            text.strong()
+                        } else {
+                            text
+                        };
+                        ui.label(text);
+                    });
                 });
-            });
-        }
-    });
+            }
+        });
 }
 
 impl eframe::App for RsgApp {
@@ -806,7 +830,8 @@ impl eframe::App for RsgApp {
         // Keyboard shortcuts: R / F5 re-scan, F1 opens About. Disabled while
         // the search box has focus so typing isn't hijacked.
         if !self.search_focused {
-            let want_rescan = root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
+            let want_rescan =
+                root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
             let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
             if want_rescan {
                 self.rescan();
@@ -875,10 +900,7 @@ impl eframe::App for RsgApp {
                 }
                 ui.separator();
                 if self.names_backfill.is_some() {
-                    ui.colored_label(
-                        MUTED,
-                        format!("· resolving names: {}", self.names_resolved),
-                    );
+                    ui.colored_label(MUTED, format!("· resolving names: {}", self.names_resolved));
                 }
                 if self.icons_backfill.is_some() || self.icons_decode.is_some() {
                     ui.colored_label(MUTED, format!("· icons: {}", self.icons_resolved));
@@ -893,7 +915,11 @@ impl eframe::App for RsgApp {
             let picked_rows: Vec<GameRow> = self
                 .games
                 .iter()
-                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query) || g.app_id.to_string().contains(&query))
+                .filter(|g| {
+                    query.is_empty()
+                        || g.name.to_lowercase().contains(&query)
+                        || g.app_id.to_string().contains(&query)
+                })
                 .filter(|g| self.picked.contains(&g.app_id))
                 .map(|g| GameRow {
                     display: format!(
@@ -907,10 +933,18 @@ impl eframe::App for RsgApp {
             let all_rows: Vec<GameRow> = self
                 .games
                 .iter()
-                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query) || g.app_id.to_string().contains(&query))
+                .filter(|g| {
+                    query.is_empty()
+                        || g.name.to_lowercase().contains(&query)
+                        || g.app_id.to_string().contains(&query)
+                })
                 .filter(|g| !self.picked.contains(&g.app_id))
                 .map(|g| GameRow {
-                    display: format!("{}{}", g.name, tags_for(&self.excluded, &self.recent, g.app_id)),
+                    display: format!(
+                        "{}{}",
+                        g.name,
+                        tags_for(&self.excluded, &self.recent, g.app_id)
+                    ),
                     app_id: g.app_id,
                 })
                 .collect();
@@ -976,7 +1010,11 @@ impl eframe::App for RsgApp {
                         let next = match cur {
                             Some(i) => (i as i64 + delta).clamp(0, count as i64 - 1) as usize,
                             None => {
-                                if delta > 0 { 0 } else { count - 1 }
+                                if delta > 0 {
+                                    0
+                                } else {
+                                    count - 1
+                                }
                             }
                         };
                         if self.nav_picked {
@@ -1025,7 +1063,7 @@ impl eframe::App for RsgApp {
                         &mut pending_toggle,
                         &self.row_textures,
                         &self.placeholder_icon,
-                            (arrow_scroll || spin_scroll) && !self.nav_picked,
+                        (arrow_scroll || spin_scroll) && !self.nav_picked,
                     );
                     self.all_sel = sel;
                     // Clicking a row retargets arrow-key navigation to
@@ -1044,30 +1082,30 @@ impl eframe::App for RsgApp {
                     } else {
                         self.picked_sel = None;
                     }
-                    if self.picked_sel.is_some() && self.picked_sel != before_picked {
-                        if let Some(i) = self.picked_sel {
-                            if let Some(row) = picked_rows.get(i) {
-                                self.store.save_last_selected(row.app_id);
-                            }
-                        }
+                    if self.picked_sel.is_some()
+                        && self.picked_sel != before_picked
+                        && let Some(i) = self.picked_sel
+                        && let Some(row) = picked_rows.get(i)
+                    {
+                        self.store.save_last_selected(row.app_id);
                     }
-                    if self.all_sel.is_some() && self.all_sel != before_all {
-                        if let Some(i) = self.all_sel {
-                            if let Some(row) = all_rows.get(i) {
-                                self.store.save_last_selected(row.app_id);
-                            }
-                        }
+                    if self.all_sel.is_some()
+                        && self.all_sel != before_all
+                        && let Some(i) = self.all_sel
+                        && let Some(row) = all_rows.get(i)
+                    {
+                        self.store.save_last_selected(row.app_id);
                     }
                     // Selecting a row updates the central cover/name area.
-                    if let Some(i) = self.picked_sel {
-                        if let Some(row) = picked_rows.get(i) {
-                            self.show_app(row.app_id);
-                        }
+                    if let Some(i) = self.picked_sel
+                        && let Some(row) = picked_rows.get(i)
+                    {
+                        self.show_app(row.app_id);
                     }
-                    if let Some(i) = self.all_sel {
-                        if let Some(row) = all_rows.get(i) {
-                            self.show_app(row.app_id);
-                        }
+                    if let Some(i) = self.all_sel
+                        && let Some(row) = all_rows.get(i)
+                    {
+                        self.show_app(row.app_id);
                     }
                 });
         }
@@ -1100,7 +1138,9 @@ impl eframe::App for RsgApp {
                 if !self.cur_name.is_empty() {
                     ui.colored_label(
                         TEXT,
-                        egui::RichText::new(self.cur_name.clone()).strong().size(20.0),
+                        egui::RichText::new(self.cur_name.clone())
+                            .strong()
+                            .size(20.0),
                     );
                 }
                 if self.cur_app_id > 0 {
@@ -1197,7 +1237,8 @@ impl eframe::App for RsgApp {
                 GOLD,
                 egui::Stroke::new(1.0, GOLD_DIM),
             ));
-            ui.painter().circle_filled(top + egui::vec2(0.0, 7.0), 5.0, TEXT);
+            ui.painter()
+                .circle_filled(top + egui::vec2(0.0, 7.0), 5.0, TEXT);
             // Center hub: idle prompt / spin state / armed state. The game name
             // and AppID live in the top block, so the hub stays minimal.
             let hub_r = (radius * 0.34).max(30.0);
@@ -1237,7 +1278,11 @@ impl eframe::App for RsgApp {
             .fill(CARD)
             .stroke(egui::Stroke::new(
                 if armed { 1.5 } else { 1.0 },
-                if armed { ACCENT } else { egui::Color32::from_gray(0x2a) },
+                if armed {
+                    ACCENT
+                } else {
+                    egui::Color32::from_gray(0x2a)
+                },
             ));
             let btn_rect = egui::Rect::from_min_size(
                 egui::pos2(panel.right() - 200.0, panel.bottom() - 52.0),
@@ -1272,12 +1317,14 @@ impl eframe::App for RsgApp {
                             ui.label("No Steam library paths have been scanned yet.");
                         } else {
                             egui::ScrollArea::vertical()
-                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                                 .show(ui, |ui| {
-                                for p in &paths {
-                                    ui.label(p.as_str());
-                                }
-                            });
+                                    for p in &paths {
+                                        ui.label(p.as_str());
+                                    }
+                                });
                         }
                     });
                 self.show_paths_window = open;

@@ -13,10 +13,7 @@
 //  - Excluded games are now persisted (the C# original kept them in memory only).
 //  - Last-winner state is a typed struct, never parsed back out of label text.
 
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-};
+use std::{collections::HashSet, path::PathBuf};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -223,7 +220,9 @@ impl Store {
             return std::collections::HashMap::new();
         };
         let Ok(map) = rows
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
             .map(|rows| rows.filter_map(Result::ok).collect())
         else {
             return std::collections::HashMap::new();
@@ -246,7 +245,9 @@ impl Store {
             return std::collections::HashMap::new();
         };
         let Ok(map) = rows
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .map(|rows| rows.filter_map(Result::ok).collect())
         else {
             return std::collections::HashMap::new();

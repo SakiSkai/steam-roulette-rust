@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use winreg::{enums::*, RegKey};
+use winreg::{RegKey, enums::*};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SteamGame {
@@ -95,7 +95,10 @@ fn try_scan_libraries() -> Result<ScanResult, String> {
     }
 
     if libraries.is_empty() {
-        return Err("No Steam library folders found. Make sure Steam is installed and you have games.".into());
+        return Err(
+            "No Steam library folders found. Make sure Steam is installed and you have games."
+                .into(),
+        );
     }
 
     // Single pass over manifests: build the game list directly (no duplicate enumeration).
@@ -110,13 +113,14 @@ fn try_scan_libraries() -> Result<ScanResult, String> {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let file_name = file_name.to_string_lossy();
-            if let Some(app_id_str) = file_name.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) {
-                if let Ok(app_id) = app_id_str.parse::<i64>() {
-                    if seen_app_ids.insert(app_id) {
-                        let name = extract_game_name_from_manifest(&entry.path(), app_id);
-                        games.push(SteamGame { app_id, name });
-                    }
-                }
+            if let Some(app_id_str) = file_name
+                .strip_prefix("appmanifest_")
+                .and_then(|s| s.strip_suffix(".acf"))
+                && let Ok(app_id) = app_id_str.parse::<i64>()
+                && seen_app_ids.insert(app_id)
+            {
+                let name = extract_game_name_from_manifest(&entry.path(), app_id);
+                games.push(SteamGame { app_id, name });
             }
         }
     }
@@ -125,7 +129,7 @@ fn try_scan_libraries() -> Result<ScanResult, String> {
         return Err("No installed games found. Install some games in Steam and try again.".into());
     }
 
-    games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    games.sort_by_key(|a| a.name.to_lowercase());
     libraries.sort();
     Ok(ScanResult {
         status: EngineStatus::Ready,
@@ -158,7 +162,10 @@ impl RootSet {
 }
 
 fn find_steam_roots() -> RootSet {
-    let mut roots = RootSet { keys: Vec::new(), seen: HashSet::new() };
+    let mut roots = RootSet {
+        keys: Vec::new(),
+        seen: HashSet::new(),
+    };
 
     for dir in COMMON_STEAM_DIRS {
         let p = Path::new(dir);
@@ -174,14 +181,13 @@ fn find_steam_roots() -> RootSet {
             Err(_) => continue,
         };
         let steam_exe: Result<String, _> = key.get_value("SteamExe");
-        if let Ok(exe) = steam_exe {
-            if !exe.is_empty() {
-                if let Some(dir) = Path::new(&exe).parent() {
-                    if dir.is_dir() && dir.join("steamapps").join("libraryfolders.vdf").is_file() {
-                        roots.insert_key(&dir.to_string_lossy());
-                    }
-                }
-            }
+        if let Ok(exe) = steam_exe
+            && !exe.is_empty()
+            && let Some(dir) = Path::new(&exe).parent()
+            && dir.is_dir()
+            && dir.join("steamapps").join("libraryfolders.vdf").is_file()
+        {
+            roots.insert_key(&dir.to_string_lossy());
         }
     }
 
@@ -193,14 +199,20 @@ fn parse_library_paths_from_vdf(content: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        let Some(idx) = trimmed.find("\"path\"") else { continue };
+        let Some(idx) = trimmed.find("\"path\"") else {
+            continue;
+        };
         let mut i = idx + "\"path\"".len();
         while i < trimmed.len()
-            && (trimmed.as_bytes()[i] == b' ' || trimmed.as_bytes()[i] == b'\t' || trimmed.as_bytes()[i] == b'"')
+            && (trimmed.as_bytes()[i] == b' '
+                || trimmed.as_bytes()[i] == b'\t'
+                || trimmed.as_bytes()[i] == b'"')
         {
             i += 1;
         }
-        let Some(rel) = trimmed[i..].find('"') else { continue };
+        let Some(rel) = trimmed[i..].find('"') else {
+            continue;
+        };
         let escaped = &trimmed[i..i + rel];
         let path = escaped.replace("\\\\", "\\");
         if Path::new(&path).is_dir() {
@@ -219,14 +231,20 @@ fn extract_game_name_from_manifest(manifest_path: &Path, app_id: i64) -> String 
     let content = decode_manifest_bytes(&bytes);
     for line in content.lines() {
         let trimmed = line.trim();
-        let Some(idx) = trimmed.find("\"name\"") else { continue };
+        let Some(idx) = trimmed.find("\"name\"") else {
+            continue;
+        };
         let mut i = idx + "\"name\"".len();
         while i < trimmed.len()
-            && (trimmed.as_bytes()[i] == b' ' || trimmed.as_bytes()[i] == b'\t' || trimmed.as_bytes()[i] == b'"')
+            && (trimmed.as_bytes()[i] == b' '
+                || trimmed.as_bytes()[i] == b'\t'
+                || trimmed.as_bytes()[i] == b'"')
         {
             i += 1;
         }
-        let Some(rel) = trimmed[i..].find('"') else { continue };
+        let Some(rel) = trimmed[i..].find('"') else {
+            continue;
+        };
         let name = &trimmed[i..i + rel];
         if !name.is_empty() {
             return name.to_string();
@@ -239,11 +257,12 @@ fn extract_game_name_from_manifest(manifest_path: &Path, app_id: i64) -> String 
 /// otherwise UTF-8 (lossy). Fixes mojibake from Valve's UTF-16 manifests.
 fn decode_manifest_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let mut units: Vec<u16> = Vec::with_capacity(rest.len() / 2);
-        let mut chunks = rest.chunks_exact(2);
-        for pair in &mut chunks {
-            units.push(u16::from_le_bytes([pair[0], pair[1]]));
-        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
@@ -273,10 +292,11 @@ pub fn find_steam_exe() -> Option<PathBuf> {
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         if let Ok(key) = RegKey::predef(hive).open_subkey(r"SOFTWARE\Valve\Steam") {
             let steam_exe: Result<String, _> = key.get_value("SteamExe");
-            if let Ok(exe) = steam_exe {
-                if !exe.is_empty() && Path::new(&exe).is_file() {
-                    return Some(PathBuf::from(exe));
-                }
+            if let Ok(exe) = steam_exe
+                && !exe.is_empty()
+                && Path::new(&exe).is_file()
+            {
+                return Some(PathBuf::from(exe));
             }
         }
     }
@@ -296,27 +316,27 @@ pub fn launch_game(app_id: i64) -> Result<(), String> {
     let uri = format!("steam://rungameid/{}", app_id);
     let was_running = steam_is_running();
 
-    if !was_running {
-        if let Some(exe) = find_steam_exe() {
-            Command::new(exe)
-                .spawn()
-                .map_err(|e| format!("Failed to start Steam: {}", e))?;
-            // Cold start: give Steam a few seconds, then fire the URI off-thread.
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
-                let _ = open::that(&uri);
-            });
-            return Ok(());
-        }
-        // No Steam.exe found; fall through to the protocol URI anyway —
-        // the registered handler will cold-start Steam by itself.
+    if !was_running && let Some(exe) = find_steam_exe() {
+        Command::new(exe)
+            .spawn()
+            .map_err(|e| format!("Failed to start Steam: {}", e))?;
+        // Cold start: give Steam a few seconds, then fire the URI off-thread.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = open::that(&uri);
+        });
+        return Ok(());
     }
+    // No Steam.exe found; fall through to the protocol URI anyway —
+    // the registered handler will cold-start Steam by itself.
 
     open::that(&uri).map_err(|e| e.to_string())
 }
 
 /// Steamweb CDN header image URL (parity with the C# original).
 pub fn cover_image_url(app_id: i64) -> String {
-    format!("https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg", app_id)
+    format!(
+        "https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg",
+        app_id
+    )
 }
-

@@ -1,78 +1,40 @@
 //! Build script: stamps the Windows version resource into the exe and exposes
-//! the effective release version to the code as `SGT_VERSION`.
+//! the package version to the code as `SGT_VERSION`.
 //!
-//! No external crates. Version precedence:
-//! 1. `SGT_VERSION` env var (set by CI to `0.1.0.<run number>`),
-//! 2. the Cargo.toml package version (the plain base, e.g. `0.1.0`); if a
-//!    legacy manifest carries semver build metadata (`0.1.0+N`) it is folded
-//!    into the dotted form here,
-//! 3. the newest git tag (`git describe`) as a last-resort fallback.
+//! `Cargo.toml` is the ONLY source of truth for the product version: the
+//! version here is `CARGO_PKG_VERSION` (the `[package].version` field), which
+//! release-please bumps deterministically from Conventional Commits. No
+//! environment override, no run number, no fallbacks — that is what keeps the
+//! exe version resource, Cargo.lock, git tags and GitHub releases in sync.
+//!
 //! The VERSIONINFO resource is compiled with the Windows SDK's rc.exe when
-//! present; if it is missing the build still succeeds (the resource is cosmetic
-//! metadata).
+//! present; if it is missing the build still succeeds (the resource is
+//! cosmetic metadata).
+//!
+//! Numeric FILEVERSION/PRODUCTVERSION use the four-component form
+//! `MAJOR.MINOR.PATCH.0` (Cargo versions are three components; the fourth is
+//! always 0). The string ProductVersion carries the plain semantic version.
 
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=SGT_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
-    // Keep the local (git-describe) fallback fresh across commits.
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
-    let version = std::env::var("SGT_VERSION")
-        .ok()
-        .map(|v| v.trim().trim_start_matches('v').to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            // CI may have written the 4th component as semver build metadata
-            // ("0.1.0+N"); fold it back into the dotted 4-part form.
-            let pkg = env!("CARGO_PKG_VERSION");
-            match pkg.split_once('+') {
-                Some((base, meta))
-                    if !base.is_empty()
-                        && !meta.is_empty()
-                        && meta.chars().all(|c| c.is_ascii_digit()) =>
-                {
-                    Some(format!("{base}.{meta}"))
-                }
-                _ => (!pkg.is_empty()).then(|| pkg.to_string()),
-            }
-        })
-        .or_else(git_tag_version)
-        .unwrap_or_else(|| "0.0.0".to_string());
+    let version = env!("CARGO_PKG_VERSION").to_string();
     println!("cargo:rustc-env=SGT_VERSION={version}");
 
     #[cfg(windows)]
     stamp_version_resource(&version);
 }
 
-/// Newest git tag without its leading `v`, e.g. `v0.1.0.11` -> `0.1.0.11`.
-/// Last-resort fallback for local builds when no other version source exists.
-fn git_tag_version() -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["describe", "--tags", "--abbrev=0"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let tag = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    let v = tag.trim_start_matches('v');
-    if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        Some(v.to_string())
-    } else {
-        None
-    }
-}
-
 #[cfg(windows)]
 fn stamp_version_resource(version: &str) {
-    // Numeric FILEVERSION/PRODUCTVERSION from the dotted version string.
+    // Numeric FILEVERSION/PRODUCTVERSION: MAJOR.MINOR.PATCH.0
     let mut nums: Vec<String> = version
         .split('.')
         .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-        .take(4)
+        .take(3)
         .map(str::to_string)
         .collect();
     while nums.len() < 4 {
