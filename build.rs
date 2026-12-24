@@ -2,11 +2,10 @@
 //! the effective release version to the code as `SGT_VERSION`.
 //!
 //! No external crates. Version precedence:
-//! 1. `SGT_VERSION` env var (set by CI to the computed release version),
-//! 2. the Cargo.toml package version — CI writes the fourth release component
-//!    back as semver build metadata (`0.1.0+N`), which is folded into the
-//!    dotted 4-part form here, so a `git pull` keeps local builds consistent
-//!    with published releases,
+//! 1. `SGT_VERSION` env var (set by CI to `0.1.0.<run number>`),
+//! 2. the Cargo.toml package version (the plain base, e.g. `0.1.0`); if a
+//!    legacy manifest carries semver build metadata (`0.1.0+N`) it is folded
+//!    into the dotted form here,
 //! 3. the newest git tag (`git describe`) as a last-resort fallback.
 //! The VERSIONINFO resource is compiled with the Windows SDK's rc.exe when
 //! present; if it is missing the build still succeeds (the resource is cosmetic
