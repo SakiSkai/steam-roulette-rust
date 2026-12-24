@@ -137,6 +137,9 @@ struct RsgApp {
     cur_app_id: i64,
     cover_app_id: Option<i64>,
     cover_ready: Arc<AtomicBool>,
+    /// True while a cover/hero fetch is in flight; the icon backfill worker
+    /// yields the network until it clears (cover images load first).
+    hero_busy: Arc<AtomicBool>,
     cover_tex: Option<egui::TextureHandle>,
     /// Source aspect ratio (width / height) of the current cover art —
     /// used to size the image widget exactly, so nothing is stretched.
@@ -206,6 +209,7 @@ impl RsgApp {
             cur_app_id: 0,
             cover_app_id: None,
             cover_ready: Arc::new(AtomicBool::new(false)),
+            hero_busy: Arc::new(AtomicBool::new(false)),
             cover_tex: None,
             cover_aspect: 3840.0 / 1250.0, // library_hero.jpg default (~3.07:1)
             confirm_pick: None,
@@ -276,16 +280,19 @@ impl RsgApp {
             return;
         }
         let ready = self.cover_ready.clone();
+        let hero_busy = self.hero_busy.clone();
         // Detached worker: never blocks the UI thread (the old join() could
         // freeze it for up to the HTTP timeout). Superseded workers are
         // harmless: their DB write is an idempotent cache update, and
         // take_cover_texture re-reads by the current app id.
+        self.hero_busy.store(true, Ordering::Relaxed);
         std::thread::Builder::new()
             .name("cover-fetch".into())
             .spawn(move || {
                 if let Some(bytes) = cover::fetch_hero_bytes(app_id) {
                     store::Store::open().save_hero(app_id, &bytes);
                 }
+                hero_busy.store(false, Ordering::Relaxed);
                 ready.store(true, Ordering::Relaxed);
             })
             .expect("spawn cover thread");
@@ -486,8 +493,9 @@ impl RsgApp {
     }
 
     /// Spawns ONE detached worker that downloads the square Steam clienticon
-    /// (hash asset) for games missing one from the cache (~400ms between requests).
-    /// cache (~400ms between requests). Guard: never respawns while a worker
+    /// (hash asset) for games missing one from the cache (~400ms between
+    /// requests). Lowest-priority network traffic: the worker yields whenever
+    /// a cover/hero fetch is in flight. Guard: never respawns while a worker
     /// is still running (receiver is Some).
     fn spawn_icon_backfill(&mut self) {
         if self.icons_backfill.is_some() {
@@ -504,10 +512,18 @@ impl RsgApp {
             return;
         }
         let (tx, rx) = mpsc::channel::<IconMsg>();
+        let hero_busy = self.hero_busy.clone();
         let spawned = std::thread::Builder::new()
             .name("icon-backfill".into())
             .spawn(move || {
                 for id in ids {
+                    // Lowest priority: yield the network while a cover/hero
+                    // fetch is in flight so background art always loads first.
+                    let mut waited = 0;
+                    while hero_busy.load(Ordering::Relaxed) && waited < 60 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        waited += 1;
+                    }
                     std::thread::sleep(Duration::from_millis(400));
                     if let Some((jpeg, rgba, w, h)) = cover::fetch_icon_bytes(id) {
                         if tx.send((id, Some(jpeg), rgba, w, h)).is_err() {
@@ -861,6 +877,11 @@ impl eframe::App for RsgApp {
             // A spin just rolled a game (or a confirmed spin moved it into
             // the Picked list): highlight it in whichever list shows it,
             // retarget arrow-key navigation and scroll it into view.
+            // Capture the selection before this frame's spin/arrow/click
+            // updates so any change — however caused — retargets navigation
+            // and gets persisted for the next launch.
+            let before_picked = self.picked_sel;
+            let before_all = self.all_sel;
             let mut spin_scroll = false;
             if let Some(app_id) = self.spin_sel_app.take() {
                 if let Some(i) = picked_rows.iter().position(|r| r.app_id == app_id) {
@@ -927,8 +948,6 @@ impl eframe::App for RsgApp {
                     }
                 }
             }
-            let before_picked = self.picked_sel;
-            let before_all = self.all_sel;
             egui::Panel::left("lists")
                 .resizable(false)
                 .default_size(340.0)
@@ -977,7 +996,14 @@ impl eframe::App for RsgApp {
                     } else if self.all_sel.is_some() && self.all_sel != before_all {
                         self.nav_picked = false;
                     }
-                    // Persist the selection so the next run can restore it.
+                    // Single-selection invariant: exactly one item across
+                    // both lists is selected at a time — picking in one list
+                    // clears the highlight in the other.
+                    if self.nav_picked {
+                        self.all_sel = None;
+                    } else {
+                        self.picked_sel = None;
+                    }
                     if self.picked_sel.is_some() && self.picked_sel != before_picked {
                         if let Some(i) = self.picked_sel {
                             if let Some(row) = picked_rows.get(i) {
