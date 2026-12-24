@@ -41,6 +41,7 @@ const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
 /// version. Shown in the About window and embedded in the PE version
 /// resource by build.rs.
 const VERSION: &str = env!("SGT_VERSION");
+const PLACEHOLDER_RED: egui::Color32 = egui::Color32::from_rgb(0xff, 0x4d, 0x4d);
 
 /// Mirrors the C# RECENT_WINDOW constant.
 const RECENT_WINDOW: usize = 5;
@@ -453,7 +454,15 @@ fn list_panel(
         .show(ui, |ui| {
         for (i, row) in rows.iter().enumerate() {
             let text = egui::RichText::new(row.display.clone());
-            let text = if *sel == Some(i) { text.strong() } else { text };
+            // Unresolved placeholder names ("AppID 362890", empty, mojibake)
+            // stand out in red bold so users spot pending backfill instantly.
+            let text = if is_placeholder_name(&row.display) {
+                text.color(PLACEHOLDER_RED).strong()
+            } else if *sel == Some(i) {
+                text.strong()
+            } else {
+                text
+            };
             let resp = ui.selectable_label(*sel == Some(i), text);
             if scroll_sel && *sel == Some(i) {
                 resp.scroll_to_me(None);
