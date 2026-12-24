@@ -60,24 +60,69 @@ pub fn fetch_app_name(app_id: i64) -> Option<String> {
     entry.get("data")?.get("name")?.as_str().map(str::to_owned)
 }
 
-/// Fetches a compact row logo for an app: the store header downscaled to
-/// ICON_H pixels tall. Returns (jpeg bytes for the DB cache, RGBA pixels,
-/// width, height). Best-effort.
+/// Fetches the square "clienticon" — the small hash-asset icon the Steam
+/// client shows next to each game. Resolves the per-app hash from the
+/// community hub page, then downloads the image. Falls back to a centered
+/// square crop of the store banner for apps without one. Returns
+/// (jpeg bytes for the DB cache, RGBA pixels, width, height). Best-effort.
 pub fn fetch_icon_bytes(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
-    const ICON_H: u32 = 48;
+    fetch_client_icon(app_id).or_else(|| fetch_square_banner(app_id))
+}
+
+/// The square community/clienticon hash asset, e.g.
+/// `steamcommunity/public/images/apps/{appid}/{hash}.jpg` (typically 32x32).
+fn fetch_client_icon(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
+    let url = format!("https://steamcommunity.com/app/{app_id}");
+    let html = agent()
+        .get(&url)
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let needle = format!("images/apps/{app_id}/");
+    let start = html.find(&needle)? + needle.len();
+    let len = html[start..]
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    let hash = &html[start..start + len];
+    let icon_url = format!(
+        "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{hash}.jpg"
+    );
+    let jpeg = agent()
+        .get(&icon_url)
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_vec()
+        .ok()
+        .filter(|b| !b.is_empty())?;
+    let rgba = image::load_from_memory(&jpeg).ok()?.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    Some((jpeg, rgba.into_raw(), w, h))
+}
+
+/// Fallback: the store banner center-cropped to a small square thumbnail.
+fn fetch_square_banner(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
+    const S: u32 = 32;
     let raw = fetch_cover_bytes(app_id)?;
     let img = image::load_from_memory(&raw).ok()?;
-    let h = img.height().max(1);
-    let w = ((img.width() as f64) * (ICON_H as f64) / (h as f64)).round().max(1.0) as u32;
-    let thumb = img.resize_exact(w, ICON_H, image::imageops::FilterType::Triangle);
+    let side = img.width().min(img.height()).max(1);
+    let x = (img.width() - side) / 2;
+    let y = (img.height() - side) / 2;
+    let sq = img
+        .crop_imm(x, y, side, side)
+        .resize_exact(S, S, image::imageops::FilterType::Triangle);
     let mut buf = Vec::new();
-    thumb
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+    sq.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
         .ok()?;
     if buf.is_empty() {
         return None;
     }
-    let rgba = thumb.to_rgba8();
+    let rgba = sq.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Some((buf, rgba.into_raw(), w, h))
 }

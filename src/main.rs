@@ -401,8 +401,8 @@ impl RsgApp {
         got
     }
 
-    /// Spawns ONE detached worker that downloads small row logos (the store
-    /// header downscaled to a compact JPEG) for games missing one from the
+    /// Spawns ONE detached worker that downloads the square Steam clienticon
+    /// (hash asset) for games missing one from the cache (~400ms between requests).
     /// cache (~400ms between requests). Guard: never respawns while a worker
     /// is still running (receiver is Some).
     fn spawn_icon_backfill(&mut self) {
@@ -626,7 +626,7 @@ fn list_panel(
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
-                    // Row logo (downscaled store header); the embedded
+                    // Row logo (square Steam clienticon); the embedded
                     // placeholder stands in until it arrives / if fetch fails.
                     let tex = textures.get(&row.app_id).unwrap_or(placeholder);
                     ui.add(

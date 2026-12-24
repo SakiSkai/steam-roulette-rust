@@ -69,6 +69,15 @@ impl Store {
             );",
         )
         .expect("SQLite schema creation failed");
+        // One-time purge (user_version bump): earlier row-logo builds cached
+        // wide banner thumbnails here; row icons are now square clienticons.
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version < 1 {
+            let _ = conn.execute("DELETE FROM app_icons", []);
+            let _ = conn.execute("PRAGMA user_version = 1", []);
+        }
         Self { conn }
     }
 
