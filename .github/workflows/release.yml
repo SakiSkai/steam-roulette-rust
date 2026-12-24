@@ -30,13 +30,14 @@ jobs:
 
       - name: Compute version tag
         id: tag
-        shell: bash
+        shell: pwsh
         run: |
-          BASE=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)"/\1/')
-          # Find the highest existing v<base>.* tag run number, then bump by 1
-          HIGHEST=$(git tag -l "v${BASE}.*" | sed -E "s/^v${BASE}\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
-          if [ -z "$HIGHEST" ]; then N=1; else N=$((HIGHEST + 1)); fi
-          echo "tag=v${BASE}.${N}" >> "$GITHUB_OUTPUT"
+          $base = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $highest = 0
+          git tag -l "v$base.*" | ForEach-Object {
+            if ($_ -match "^v[regex]::Escape($base)\.(\d+)$") { [int]$Matches[1] }
+          } | ForEach-Object { if ($_ -gt $highest) { $highest = $_ } }
+          "tag=v$base.$($highest + 1)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Package artifact
         shell: pwsh
