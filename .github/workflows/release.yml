@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry/build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Compute version tag
+        id: tag
+        shell: bash
+        run: |
+          BASE=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)"/\1/')
+          # Find the highest existing v<base>.* tag run number, then bump by 1
+          HIGHEST=$(git tag -l "v${BASE}.*" | sed -E "s/^v${BASE}\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          if [ -z "$HIGHEST" ]; then N=1; else N=$((HIGHEST + 1)); fi
+          echo "tag=v${BASE}.${N}" >> "$GITHUB_OUTPUT"
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rsg_exec.exe dist/
+          Compress-Archive -Path dist/rsg_exec.exe -DestinationPath "dist/rsg_exec-win64-${{ steps.tag.outputs.tag }}.zip"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" `
+            "dist/rsg_exec-win64-${{ steps.tag.outputs.tag }}.zip" `
+            --target "${{ github.sha }}" `
+            --title "${{ steps.tag.outputs.tag }}" `
+            --generate-notes
