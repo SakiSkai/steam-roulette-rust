@@ -1,0 +1,581 @@
+// RSG_EXEC — Rust port of the Steam Random Game Selector ("Steam Roulette").
+//
+// Behaviour mirrors the C# original (auto-scan on launch, picked-games history,
+// recent-apps filter, cover art, exclusions), with the audit bugs fixed:
+//   * SPIN re-entrancy guard (double-click can no longer launch two games)
+//   * launch uses registry-discovered Steam root + sleep on a background thread
+//   * exclusions persist across runs (C# kept them in memory only)
+//   * cache lives in %APPDATA%\SteamRoulette, never next to the exe
+//   * right-click exclusion carries the app id directly (no wrapped-line mapping bugs)
+//   * picked_games.json / panel_game_area_state.json stay C#-compatible (shared state)
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cover;
+mod engine;
+mod store;
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use eframe::egui;
+use engine::SteamGame;
+use store::{PanelState, Store};
+
+// ---- palette (drafts/draft2-card-modern.html) ----
+const BG: egui::Color32 = egui::Color32::from_rgb(0x0b, 0x0c, 0x10);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x13, 0x15, 0x1a);
+const CARD_HOVER: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x1d, 0x26);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x00, 0xd2, 0xff);
+const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0xb3);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xee, 0xf5);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x7f, 0x8c, 0x9d);
+const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
+
+const EXCLUDED_FILE: &str = "excluded_ids.json";
+const PICKED_FILE: &str = "picked_games.json";
+/// Mirrors the C# RECENT_WINDOW constant.
+const RECENT_WINDOW: usize = 5;
+
+fn dark_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
+    visuals.panel_fill = BG;
+    visuals.window_fill = BG;
+    visuals.faint_bg_color = CARD;
+    visuals.extreme_bg_color = CARD;
+    visuals.selection.bg_fill = ACCENT_DIM;
+    visuals.selection.stroke.color = ACCENT;
+    visuals.widgets.noninteractive.bg_fill = CARD;
+    visuals.widgets.noninteractive.weak_bg_fill = CARD;
+    visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+    visuals.widgets.inactive.bg_fill = CARD;
+    visuals.widgets.inactive.bg_stroke.color = egui::Color32::from_gray(0x2a);
+    visuals.widgets.inactive.weak_bg_fill = CARD;
+    visuals.widgets.inactive.fg_stroke.color = TEXT;
+    visuals.widgets.hovered.bg_fill = CARD_HOVER;
+    visuals.widgets.hovered.bg_stroke.color = ACCENT_DIM;
+    visuals.widgets.hovered.weak_bg_fill = CARD_HOVER;
+    visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+    visuals.widgets.active.bg_fill = ACCENT_DIM;
+    visuals.widgets.active.bg_stroke.color = ACCENT;
+    visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+    visuals.widgets.open.bg_fill = CARD_HOVER;
+    visuals.hyperlink_color = ACCENT;
+    visuals
+}
+
+/// One row in a game list panel: display text + the app id it refers to.
+struct GameRow {
+    display: String,
+    app_id: i64,
+}
+
+struct RsgApp {
+    store: Store,
+    games: Vec<SteamGame>,
+    /// Persisted right-click exclusions (audit fix: C# kept these in memory only).
+    excluded: HashSet<i64>,
+    /// Persisted spin history; file-compatible with the C# app.
+    picked: HashSet<i64>,
+    /// In-memory stack of the last RECENT_WINDOW picks (C# `_recentApps`).
+    recent: VecDeque<i64>,
+    library_paths: Vec<String>,
+    picked_sel: Option<usize>,
+    all_sel: Option<usize>,
+    status: String,
+    busy: bool,
+    need_autoscan: bool,
+    show_paths_window: bool,
+    /// Current pick, shown as the big game-name / AppID labels (C# panelGameArea).
+    cur_name: String,
+    cur_app_id: i64,
+    cover_app_id: Option<i64>,
+    cover_ready: Arc<AtomicBool>,
+    cover_tex: Option<egui::TextureHandle>,
+    /// Spin awaiting user confirmation (confirm modal); None when idle.
+    confirm_pick: Option<SteamGame>,
+    token_active: bool,
+    fetch_cover: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RsgApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(dark_visuals(egui::Visuals::dark()));
+        let mut app = Self {
+            store: Store::open(),
+            games: Vec::new(),
+            excluded: HashSet::new(),
+            picked: HashSet::new(),
+            recent: VecDeque::new(),
+            library_paths: Vec::new(),
+            picked_sel: None,
+            all_sel: None,
+            status: "Scanning for Steam libraries...".into(),
+            busy: false,
+            need_autoscan: true,
+            show_paths_window: false,
+            cur_name: String::new(),
+            cur_app_id: 0,
+            cover_app_id: None,
+            cover_ready: Arc::new(AtomicBool::new(false)),
+            cover_tex: None,
+            confirm_pick: None,
+            token_active: false,
+            fetch_cover: None,
+        };
+        app.excluded = app.store.load_ids(EXCLUDED_FILE);
+        app.picked = app.store.load_ids(PICKED_FILE);
+        app.restore_last_spin();
+        app
+    }
+
+    fn persist_exclusions(&mut self) {
+        self.store.save_ids(EXCLUDED_FILE, &self.excluded);
+    }
+
+    fn persist_picked(&mut self) {
+        self.store.save_ids(PICKED_FILE, &self.picked);
+    }
+
+    fn restore_last_spin(&mut self) {
+        if let Some(state) = self.store.load_panel_state() {
+            if state.app_id > 0 && !state.game_name.trim().is_empty() {
+                self.cur_name = state.game_name.clone();
+                self.cur_app_id = state.app_id;
+                self.set_cover_request(state.app_id);
+                self.status = format!("Last spin: {} (app {})", state.game_name, state.app_id);
+            }
+        }
+    }
+
+    fn set_cover_request(&mut self, app_id: i64) {
+        self.cover_ready.store(false, Ordering::Relaxed);
+        self.cover_app_id = Some(app_id);
+        self.cover_tex = None; // avoid showing the previous game's cover while fetching
+        self.token_active = true;
+        let cache = self.store.images_dir();
+        let ready = self.cover_ready.clone();
+        // Serialise workers: only ever one fetch in flight.
+        if let Some(handle) = self.fetch_cover.take() {
+            let _ = handle.join();
+        }
+        self.fetch_cover = Some(
+            std::thread::Builder::new()
+                .name("cover-fetch".into())
+                .spawn(move || {
+                    // fetch_cover_bytes is cache-first and writes through on network hits.
+                    let _bytes = cover::fetch_cover_bytes(app_id, &cache);
+                    ready.store(true, Ordering::Relaxed);
+                })
+                .expect("spawn cover thread"),
+        );
+    }
+
+    /// Loads the cover texture for the current request, if the fetch finished.
+    fn take_cover_texture(&mut self, ctx: &egui::Context) {
+        if !self.token_active || !self.cover_ready.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(app_id) = self.cover_app_id else { return };
+        let path = self.store.images_dir().join(format!("{app_id}.jpg"));
+        let Ok(img) = image::open(&path) else { return };
+        let rgba = img.to_rgba8();
+        let col = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        self.cover_tex = Some(ctx.load_texture("cover", col, egui::TextureOptions::LINEAR));
+        self.token_active = false;
+    }
+
+    fn rescan(&mut self) {
+        self.busy = true;
+        self.status = "Scanning for Steam libraries...".into();
+        let result = engine::scan_libraries();
+        match result.status {
+            engine::EngineStatus::Error => {
+                self.status = format!("Error: {}", result.error_message);
+            }
+            engine::EngineStatus::Ready => {
+                self.library_paths = result.library_paths;
+                // C# sorts by name (OrdinalIgnoreCase) before display.
+                let mut games = result.games;
+                games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                self.games = games;
+                self.picked_sel = None;
+                self.all_sel = None;
+                self.status = format!(
+                    "Found {} sources - {} games ready to spin.",
+                    self.library_paths.len(),
+                    self.games.len()
+                );
+                // C# ScanAsync restores the last-winner panel state after a scan
+                // when no game is shown yet.
+                if self.cur_app_id == 0 {
+                    self.restore_last_spin();
+                }
+            }
+        }
+        self.busy = false;
+    }
+
+    fn spin(&mut self) {
+        if self.busy {
+            return; // re-entrancy guard (audit bug #2)
+        }
+        let recent: HashSet<i64> = self.recent.iter().copied().collect();
+        let pool: Vec<&SteamGame> = self
+            .games
+            .iter()
+            .filter(|g| !self.excluded.contains(&g.app_id) && !recent.contains(&g.app_id))
+            .collect();
+        if pool.is_empty() {
+            self.status = format!("No eligible games! All {} excluded/recent.", self.games.len());
+            return;
+        }
+        // Avoid repeating the previous pick when possible.
+        let last_id = self.store.load_panel_state().map(|s| s.app_id);
+        let mut idx = rand::random_range(0..pool.len());
+        if pool.len() > 1 {
+            for _ in 0..8 {
+                if last_id != Some(pool[idx].app_id) {
+                    break;
+                }
+                idx = rand::random_range(0..pool.len());
+            }
+        }
+        let pick = pool[idx].clone();
+        self.cur_name = pick.name.clone();
+        self.cur_app_id = pick.app_id;
+        self.set_cover_request(pick.app_id);
+        self.status = format!("Rolled: {} — confirm to launch.", pick.name);
+        // Launch is NOT immediate: the user confirms via the modal prompt.
+        self.confirm_pick = Some(pick);
+    }
+
+    /// Commits a confirmed spin: records history and launches the game.
+    fn confirm_spin(&mut self) {
+        let Some(pick) = self.confirm_pick.take() else {
+            return;
+        };
+        // Recent-apps window (C#: Stack<int> capped at RECENT_WINDOW, in-memory).
+        self.recent.push_front(pick.app_id);
+        while self.recent.len() > RECENT_WINDOW {
+            self.recent.pop_back();
+        }
+        self.picked.insert(pick.app_id);
+        self.persist_picked();
+        self.store.save_panel_state(&PanelState {
+            game_name: pick.name.clone(),
+            app_id: pick.app_id,
+        });
+        match engine::launch_game(pick.app_id) {
+            Ok(()) => self.status = format!("Launching {}...", pick.name),
+            Err(e) => self.status = format!("Failed to launch {}. Is Steam running? ({e})", pick.name),
+        }
+    }
+}
+
+fn list_panel(
+    ui: &mut egui::Ui,
+    title: &str,
+    rows: &[GameRow],
+    accent: egui::Color32,
+    sel: &mut Option<usize>,
+    pending: &mut Option<i64>,
+) {
+    ui.horizontal(|ui| {
+        ui.colored_label(accent, egui::RichText::new(title).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.colored_label(MUTED, format!("{} games", rows.len()));
+        });
+    });
+    ui.separator();
+    // Scrollbar is always visible (parity with the C# TextBox ScrollBars default)
+    // and always scrollable — C# lists never scrolled without one.
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .id_salt(if accent == PICKED_ORANGE { "picked_scroll" } else { "all_scroll" })
+        .show(ui, |ui| {
+        for (i, row) in rows.iter().enumerate() {
+            let text = egui::RichText::new(row.display.clone());
+            let text = if *sel == Some(i) { text.strong() } else { text };
+            let resp = ui.selectable_label(*sel == Some(i), text);
+            if resp.clicked() {
+                *sel = Some(i);
+            }
+            if resp.secondary_clicked() {
+                *pending = Some(row.app_id);
+            }
+        }
+    });
+}
+
+impl eframe::App for RsgApp {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // C# auto-scans on Form.Load.
+        if self.need_autoscan {
+            self.need_autoscan = false;
+            self.rescan();
+        }
+
+        let mut pending_toggle: Option<i64> = None;
+
+        // Menu bar (mirrors the C# MenuStrip).
+        egui::Panel::top("menu").show(root, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("Scan", |ui| {
+                    if ui.button("Re-scan Libraries").clicked() {
+                        self.rescan();
+                        ui.close();
+                    }
+                    if ui.button("Show Library Paths").clicked() {
+                        self.show_paths_window = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    ui.label("RSG_EXEC — Rust port of Steam Random Game Selector");
+                    ui.separator();
+                    ui.label("Left-click: select game. Right-click: toggle exclusion.");
+                    ui.label("State: %APPDATA%\\SteamRoulette");
+                });
+            });
+        });
+
+        // Status bar (C# lblStatus docks under the menu strip).
+        egui::Panel::top("status").show(root, |ui| {
+            ui.colored_label(MUTED, self.status.as_str());
+        });
+
+        // --- bottom: the two game lists side by side (C# gameListLayout:
+        // Dock=Bottom, 180px tall, two 50% columns).
+        {
+            let picked_rows: Vec<GameRow> = self
+                .games
+                .iter()
+                .filter(|g| self.picked.contains(&g.app_id))
+                .map(|g| GameRow {
+                    display: format!(
+                        "★ {}{}",
+                        g.name,
+                        tags_for(&self.excluded, &self.recent, g.app_id)
+                    ),
+                    app_id: g.app_id,
+                })
+                .collect();
+            let all_rows: Vec<GameRow> = self
+                .games
+                .iter()
+                .filter(|g| !self.picked.contains(&g.app_id))
+                .enumerate()
+                .map(|(n, g)| GameRow {
+                    display: format!(
+                        "{}. {}{}",
+                        n + 1,
+                        g.name,
+                        tags_for(&self.excluded, &self.recent, g.app_id)
+                    ),
+                    app_id: g.app_id,
+                })
+                .collect();
+            egui::Panel::bottom("lists")
+                .resizable(true)
+                .default_size(180.0)
+                .show(root, |ui| {
+                    ui.columns(2, |ui| {
+                        let mut sel = self.picked_sel;
+                        list_panel(
+                            &mut ui[0],
+                            "Picked",
+                            &picked_rows,
+                            PICKED_ORANGE,
+                            &mut sel,
+                            &mut pending_toggle,
+                        );
+                        self.picked_sel = sel;
+                        let mut sel = self.all_sel;
+                        list_panel(
+                            &mut ui[1],
+                            "All Games",
+                            &all_rows,
+                            ACCENT,
+                            &mut sel,
+                            &mut pending_toggle,
+                        );
+                        self.all_sel = sel;
+                    });
+                });
+        }
+
+        // --- central (C# panelMain): SPIN on top, cover + game name / AppID below.
+        egui::CentralPanel::default().show(root, |ui| {
+            // C# panelButtonArea (Dock=Top) with the big SPIN button.
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                let spin = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new("SPIN").size(28.0).color(ACCENT),
+                    )
+                    .min_size(egui::vec2(240.0, 56.0)),
+                );
+                if spin.clicked() {
+                    self.spin();
+                }
+                ui.add_space(8.0);
+            });
+            // C# panelGameArea: cover zoomed to fill, name/AppID shown beneath.
+            let avail = ui.available_size();
+            ui.vertical_centered(|ui| {
+                if let Some(tex) = self.cover_tex.as_ref() {
+                    let img_h = (avail.y - 80.0).max(60.0);
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(avail.x * 0.7, img_h),
+                        ))
+                        .maintain_aspect_ratio(true)
+                        .max_size(egui::vec2(avail.x, avail.y)),
+                    );
+                } else {
+                    ui.add_space(60.0);
+                    ui.colored_label(MUTED, "No cover yet — SPIN to fetch one.");
+                }
+                if !self.cur_name.is_empty() {
+                    ui.colored_label(
+                        TEXT,
+                        egui::RichText::new(self.cur_name.clone()).strong().size(20.0),
+                    );
+                }
+                if self.cur_app_id > 0 {
+                    ui.colored_label(MUTED, format!("AppID: {}", self.cur_app_id));
+                }
+            });
+        });
+
+        // Cover pickup + "Show Library Paths" window (C# MessageBox equivalent).
+        {
+            let ctx = root.ctx();
+            self.take_cover_texture(ctx);
+            if self.show_paths_window {
+                let mut open = true;
+                let paths = self.library_paths.clone();
+                let title = if paths.is_empty() {
+                    "Library Paths".to_string()
+                } else {
+                    format!("Steam Library Paths ({})", paths.len())
+                };
+                egui::Window::new(title)
+                    .open(&mut open)
+                    .default_size((420.0, 320.0))
+                    .show(ctx, |ui| {
+                        if paths.is_empty() {
+                            ui.label("No Steam library paths have been scanned yet.");
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for p in &paths {
+                                    ui.label(p.as_str());
+                                }
+                            });
+                        }
+                    });
+                self.show_paths_window = open;
+            }
+        }
+
+        // Spin confirmation prompt — the game is only launched after the user
+        // confirms; the modal shows the cover art, name and App ID.
+        if self.confirm_pick.is_some() {
+            let pick = self.confirm_pick.clone().expect("checked above");
+            let mut do_launch = false;
+            let mut do_cancel = false;
+            egui::Modal::new(egui::Id::unique("spin_confirm")).show(root.ctx(), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.colored_label(
+                        TEXT,
+                        egui::RichText::new(pick.name.clone()).strong().size(22.0),
+                    );
+                    ui.colored_label(MUTED, format!("AppID: {}", pick.app_id));
+                    ui.add_space(8.0);
+                    if let Some(tex) = self.cover_tex.as_ref() {
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                tex.id(),
+                                egui::vec2(320.0, 150.0),
+                            ))
+                            .maintain_aspect_ratio(true),
+                        );
+                    } else {
+                        ui.add_space(70.0);
+                        ui.colored_label(MUTED, "Loading cover art...");
+                    }
+                    ui.add_space(10.0);
+                    ui.colored_label(MUTED, "Launch this game now?");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let launch = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Launch").strong().color(ACCENT),
+                            )
+                            .min_size(egui::vec2(130.0, 34.0)),
+                        );
+                        let cancel =
+                            ui.add(egui::Button::new("Cancel").min_size(egui::vec2(130.0, 34.0)));
+                        if launch.clicked() {
+                            do_launch = true;
+                        }
+                        if cancel.clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            });
+            if do_launch {
+                self.confirm_spin();
+            } else if do_cancel {
+                self.confirm_pick = None;
+                self.status = format!("Launch cancelled — {} was not started.", pick.name);
+            }
+        }
+        // Right-click toggles exclusion (audit bug #1 fix: real list rows carry the
+        // app id directly — no wrapped-line index mapping).
+        if let Some(app_id) = pending_toggle {
+            if !self.excluded.insert(app_id) {
+                self.excluded.remove(&app_id);
+                self.status = format!("Re-included app {app_id}");
+            } else {
+                self.status = format!("Excluded app {app_id}");
+            }
+            self.persist_exclusions();
+        }
+    }
+}
+
+fn tags_for(excluded: &HashSet<i64>, recent: &VecDeque<i64>, app_id: i64) -> String {
+    let mut s = String::new();
+    if excluded.contains(&app_id) {
+        s.push_str(" [EXCLUDED]");
+    }
+    if recent.contains(&app_id) {
+        s.push_str(" [RECENT]");
+    }
+    s
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 700.0])
+            .with_min_inner_size([640.0, 480.0])
+            .with_title("Steam Roulette"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Steam Roulette",
+        options,
+        Box::new(|cc| Ok(Box::new(RsgApp::new(cc)))),
+    )
+}

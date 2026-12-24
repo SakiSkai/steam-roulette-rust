@@ -1,0 +1,10 @@
+# Rust port of the app (Cargo)
+/target/
+
+# Editor / OS
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
