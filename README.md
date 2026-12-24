@@ -11,8 +11,8 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
 - **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
-- **Cover art** — fetches and caches cover images for spun games under `%APPDATA%\SteamRoulette\images\`.
-- **Shared state with the original** — reads/writes the same `%APPDATA%\SteamRoulette\picked_games.json` used by the C# version.
+- **Cover art** — fetches and caches cover images for spun games in `.imagecache\` next to the exe.
+- **Fully portable** — nothing is written to `%APPDATA%`; all state lives next to the `.exe` (JSON format stays compatible with the C# version).
 
 ## Build
 
@@ -26,12 +26,14 @@ The binary lands at `target\release\rsg_exec.exe`.
 
 ## Data locations
 
+The app is completely portable: every file it creates sits next to the `.exe`. Copy the whole folder to a USB stick or another PC and your history comes with it.
+
 | File | Purpose |
 | --- | --- |
-| `%APPDATA%\SteamRoulette\picked_games.json` | Spin history (shared with the C# version) |
-| `%APPDATA%\SteamRoulette\panel_game_area_state.json` | Last spun game (shared with the C# version) |
-| `%APPDATA%\SteamRoulette\excluded_ids.json` | Right-click exclusions |
-| `%APPDATA%\SteamRoulette\images\<appid>.jpg` | Cached cover art |
+| `picked_games.json` | Spin history (C#-compatible format) |
+| `panel_game_area_state.json` | Last spun game (C#-compatible format) |
+| `excluded_ids.json` | Right-click exclusions |
+| `.imagecache\<appid>.jpg` | Cached cover art |
 
 ## Bug fixes vs. the original C# version
 
@@ -42,7 +44,7 @@ The binary lands at `target\release\rsg_exec.exe`.
 5. `appmanifest_*.acf` files are enumerated once, not twice.
 6. No duplicate load/restore of panel state.
 7. State round-trips through typed structures, not label text.
-8. Cover cache lives in `%APPDATA%` (not next to the exe) and file locks are avoided.
+8. The app is fully portable: all state (including the cover cache in `.imagecache\`) lives next to the exe instead of `%APPDATA%`; file locks are avoided.
 9. Launch processes don't inherit console windows; scanning is cancellable.
 
 ## License

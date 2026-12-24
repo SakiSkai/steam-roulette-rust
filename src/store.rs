@@ -1,10 +1,13 @@
-// Persistence for Steam Roulette state under %APPDATA%\SteamRoulette.
+// Portable persistence for Steam Roulette: everything lives next to the .exe.
+//
+// - State files (picked_games.json, excluded_ids.json,
+//   panel_game_area_state.json) sit in the exe's own directory.
+// - Cover art is cached in <exe dir>\.imagecache.
 //
 // Audit fixes baked in vs. the C# original:
 //  - Excluded games are now persisted (the C# original kept them in memory only).
 //  - Last-winner state is a typed struct, never parsed back out of label text.
-//  - picked_games.json stays format-compatible with the C# app (plain int array),
-//    and panel state uses PascalCase keys so both apps can share the files.
+//  - picked_games.json stays format-compatible with the C# app (plain int array).
 
 use std::{
     collections::HashSet,
@@ -27,16 +30,17 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (and creates) the state directory: %APPDATA%\SteamRoulette.
+    /// Opens the portable state directory (the exe's own folder) and
+    /// creates the `.imagecache` subfolder for cover art.
     pub fn open() -> Self {
         let dir = state_dir();
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::create_dir_all(dir.join("images"));
+        let _ = fs::create_dir_all(dir.join(".imagecache"));
         Self { dir }
     }
 
     pub fn images_dir(&self) -> PathBuf {
-        self.dir.join("images")
+        self.dir.join(".imagecache")
     }
 
     fn path(&self, file: &str) -> PathBuf {
@@ -74,12 +78,15 @@ impl Store {
     }
 }
 
+/// The directory containing the running .exe — the app's portable home.
+/// Falls back to the current working directory only if the exe path
+/// cannot be determined.
 fn state_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("SteamRoulette");
+    match std::env::current_exe() {
+        Ok(exe) => exe
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette")),
+        Err(_) => std::env::temp_dir().join("SteamRoulette"),
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join(r"AppData\Roaming\SteamRoulette");
-    }
-    std::env::temp_dir().join("SteamRoulette")
 }

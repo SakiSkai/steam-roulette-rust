@@ -1,9 +1,8 @@
-// Cover-art fetching with an on-disk cache under %APPDATA%\SteamRoulette\images.
+// Cover-art fetching with an on-disk cache in <exe dir>\.imagecache.
 //
 // Audit fixes baked in vs. the C# original:
-//  - Cache lives in %APPDATA% (writable everywhere), not next to the exe
-//    (the C# original wrote into AppContext.BaseDirectory, which breaks for
-//    installs under Program Files).
+//  - Cache lives next to the exe in .imagecache (fully portable; nothing
+//    touches %APPDATA%), and the whole app's state travels with the binary.
 //  - Bytes are decoded fully into memory; no Image.FromFile-style file locks.
 
 use std::path::Path;

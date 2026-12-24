@@ -5,9 +5,9 @@
 //   * SPIN re-entrancy guard (double-click can no longer launch two games)
 //   * launch uses registry-discovered Steam root + sleep on a background thread
 //   * exclusions persist across runs (C# kept them in memory only)
-//   * cache lives in %APPDATA%\SteamRoulette, never next to the exe
+//   * fully portable: all state (JSON + .imagecache) lives next to the exe
 //   * right-click exclusion carries the app id directly (no wrapped-line mapping bugs)
-//   * picked_games.json / panel_game_area_state.json stay C#-compatible (shared state)
+//   * picked_games.json / panel_game_area_state.json keep the C# format
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -340,7 +340,7 @@ impl eframe::App for RsgApp {
                     ui.label("RSG_EXEC — Rust port of Steam Random Game Selector");
                     ui.separator();
                     ui.label("Left-click: select game. Right-click: toggle exclusion.");
-                    ui.label("State: %APPDATA%\\SteamRoulette");
+                    ui.label("State: portable - saved next to the .exe");
                 });
             });
         });
