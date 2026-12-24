@@ -24,7 +24,7 @@ Requires the Rust toolchain (2024 edition, rustc ≥ 1.85) and an MSVC toolchain
 cargo build --release --locked
 ```
 
-The binary lands at `target\release\rsg_exec.exe`.
+The binary lands at `target\release\SteamRouletteRust.exe`.
 
 ## Data locations
 
@@ -41,7 +41,7 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 
 ## Releases
 
-Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes a new release (`v0.1.0.N`) with a plain `rsg_exec.exe` attached — no installer, just download and run.
+Every push to `main` triggers a GitHub Actions workflow that builds an optimized Windows binary (`opt-level="z"`, fat LTO, stripped) and publishes a new release (`v0.1.0.N`) with a plain `SteamRouletteRust.exe` attached — no installer, just download and run.
 
 ## License
 

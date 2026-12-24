@@ -3,6 +3,10 @@ name = "rsg_exec"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "SteamRouletteRust"
+path = "src/main.rs"
+
 [dependencies]
 # glow = OpenGL backend; avoids pulling in wgpu + naga (multi-MB savings)
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }

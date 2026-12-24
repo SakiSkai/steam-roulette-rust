@@ -44,14 +44,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/rsg_exec.exe dist/rsg_exec.exe
+          Copy-Item target/release/SteamRouletteRust.exe dist/SteamRouletteRust.exe
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ steps.tag.outputs.tag }}" `
-            "dist/rsg_exec.exe" `
+            "dist/SteamRouletteRust.exe" `
             --target "${{ github.sha }}" `
             --title "${{ steps.tag.outputs.tag }}" `
             --generate-notes
