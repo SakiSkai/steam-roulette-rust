@@ -54,7 +54,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS excluded_games (
                  app_id INTEGER PRIMARY KEY
              );
-            CREATE TABLE IF NOT EXISTS preferences (
+             CREATE TABLE IF NOT EXISTS preferences (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );

@@ -63,19 +63,19 @@ fn dark_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
     visuals.widgets.open.bg_fill = CARD_HOVER;
     visuals.hyperlink_color = ACCENT;
-        // Hard-edged UI: square corners on every widget, window, menu and
-        // scrollbar (scrollbars take their rounding from the widget visuals).
-        visuals.window_corner_radius = egui::CornerRadius::ZERO;
-        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-        for w in [
-            &mut visuals.widgets.noninteractive,
-            &mut visuals.widgets.inactive,
-            &mut visuals.widgets.hovered,
-            &mut visuals.widgets.active,
-            &mut visuals.widgets.open,
-        ] {
-            w.corner_radius = egui::CornerRadius::ZERO;
-        }
+    // Hard-edged UI: square corners on every widget, window, menu and
+    // scrollbar (scrollbars take their rounding from the widget visuals).
+    visuals.window_corner_radius = egui::CornerRadius::ZERO;
+    visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::ZERO;
+    }
     visuals
 }
 
@@ -115,11 +115,20 @@ struct RsgApp {
     name_cache: HashMap<i64, String>,
     /// Receiver for the detached name-backfill worker; None when idle.
     names_backfill: Option<mpsc::Receiver<(i64, String)>>,
+    /// Official names resolved by the backfill worker this run.
+    names_resolved: usize,
+    /// Live search query filtering both lists (empty = no filtering).
+    search: String,
+    /// Previous trimmed/lowercased query; changing it drops stale selections.
+    search_last: String,
+    /// True while the search box holds keyboard focus (gates global shortcuts).
+    search_focused: bool,
 }
 
 impl RsgApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(dark_visuals(egui::Visuals::dark()));
+        install_cjk_fallback_fonts(&cc.egui_ctx);
         let mut app = Self {
             store: Store::open(),
             games: Vec::new(),
@@ -143,6 +152,10 @@ impl RsgApp {
             token_active: false,
             name_cache: HashMap::new(),
             names_backfill: None,
+            names_resolved: 0,
+            search: String::new(),
+            search_last: String::new(),
+            search_focused: false,
         };
         app.excluded = app.store.load_excluded();
         app.picked = app.store.load_picked();
@@ -320,6 +333,7 @@ impl RsgApp {
             }
         }
         let got = !pending.is_empty();
+        self.names_resolved += pending.len();
         for (id, name) in pending {
             if let Some(g) = self.games.iter_mut().find(|g| g.app_id == id) {
                 g.name = name.clone();
@@ -441,15 +455,25 @@ impl eframe::App for RsgApp {
             root.ctx().request_repaint();
         }
 
-        // Keyboard shortcuts: R / F5 re-scan, F1 opens About. The app has no
-        // text input fields, so global key handling is safe.
-        let want_rescan = root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
-        let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
-        if want_rescan {
-            self.rescan();
+        // Keyboard shortcuts: R / F5 re-scan, F1 opens About. Disabled while
+        // the search box has focus so typing isn't hijacked.
+        if !self.search_focused {
+            let want_rescan = root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
+            let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
+            if want_rescan {
+                self.rescan();
+            }
+            if want_about {
+                self.show_about = true;
+            }
         }
-        if want_about {
-            self.show_about = true;
+        // A changed search query refilters both lists; the old row selections
+        // no longer point at the same games, so drop them.
+        let query = self.search.trim().to_lowercase();
+        if query != self.search_last {
+            self.search_last = query.clone();
+            self.picked_sel = None;
+            self.all_sel = None;
         }
 
         let mut pending_toggle: Option<i64> = None;
@@ -471,6 +495,26 @@ impl eframe::App for RsgApp {
                     self.show_about = true;
                 }
                 ui.separator();
+                // Live search: filters the Picked and All Games lists as you
+                // type; Esc clears it while the box has focus.
+                let mut text = std::mem::take(&mut self.search);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .hint_text("Search…")
+                        .desired_width(220.0),
+                );
+                self.search = text;
+                self.search_focused = resp.has_focus();
+                if self.search_focused && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.search.clear();
+                }
+                ui.separator();
+                if self.names_backfill.is_some() {
+                    ui.colored_label(
+                        MUTED,
+                        format!("· resolving names: {}", self.names_resolved),
+                    );
+                }
                 ui.colored_label(MUTED, self.status.as_str());
             });
         });
@@ -481,6 +525,7 @@ impl eframe::App for RsgApp {
             let picked_rows: Vec<GameRow> = self
                 .games
                 .iter()
+                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
                 .filter(|g| self.picked.contains(&g.app_id))
                 .map(|g| GameRow {
                     display: format!(
@@ -494,6 +539,7 @@ impl eframe::App for RsgApp {
             let all_rows: Vec<GameRow> = self
                 .games
                 .iter()
+                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
                 .filter(|g| !self.picked.contains(&g.app_id))
                 .enumerate()
                 .map(|(n, g)| GameRow {
@@ -715,16 +761,56 @@ impl eframe::App for RsgApp {
     }
 }
 
-/// Placeholder display name needing a name backfill: empty, matching
-/// ^appid_\d+$ (ASCII case-insensitive), or containing a U+FFFD replacement char.
+/// Placeholder display name needing a name backfill: empty, an app-id style
+/// fallback ("appid_123", "AppID 123", "APPID:123" — any case/separator), or
+/// containing a U+FFFD replacement char.
 fn is_placeholder_name(name: &str) -> bool {
     let t = name.trim();
     if t.is_empty() || t.contains('\u{FFFD}') {
         return true;
     }
-    match t.get(..6) {
-        Some(head) => head.eq_ignore_ascii_case("appid_") && t[6..].bytes().all(|b| b.is_ascii_digit()),
-        None => false,
+    if let Some(rest) = t.to_lowercase().strip_prefix("appid") {
+        let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Registers Windows system CJK fonts as lowest-priority proportional fallbacks
+/// so Chinese/Japanese/Korean game names render instead of tofu boxes.
+/// Best-effort: every missing font file is skipped silently.
+fn install_cjk_fallback_fonts(ctx: &egui::Context) {
+    // First available Simplified Chinese face, plus Japanese and Korean faces.
+    let mut candidates: Vec<(&str, &str)> = Vec::new();
+    for path in [
+        r"C:\Windows\Fonts\msyh.ttc",   // Microsoft YaHei
+        r"C:\Windows\Fonts\simsun.ttc", // SimSun
+        r"C:\Windows\Fonts\simhei.ttf", // SimHei
+    ] {
+        if std::path::Path::new(path).exists() {
+            candidates.push(("cjk-sc", path));
+            break;
+        }
+    }
+    for pair in [
+        ("msgothic", r"C:\Windows\Fonts\msgothic.ttc"), // MS Gothic (JP)
+        ("malgun", r"C:\Windows\Fonts\malgun.ttf"),     // Malgun Gothic (KR)
+    ] {
+        if std::path::Path::new(pair.1).exists() {
+            candidates.push(pair);
+        }
+    }
+    for (name, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            ctx.add_font(egui::FontInsert::new(
+                name,
+                egui::FontData::from_owned(bytes),
+                vec![egui::InsertFontFamily {
+                    family: egui::FontFamily::Proportional,
+                    priority: egui::FontPriority::Lowest,
+                }],
+            ));
+        }
     }
 }
 

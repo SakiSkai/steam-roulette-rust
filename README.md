@@ -12,6 +12,8 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm (Esc or closing it cancels).
 - **Selection-driven cover preview** — selecting a game in either list (Picked or All Games) updates the central cover area.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
+- **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
+- **Automatic name backfill** — entries whose local manifest only yielded a placeholder name (`appid_12345`) are resolved to their official Steam store names by a background worker; resolved names are cached in the database, so the list improves over time without ever blocking the UI.
 - **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
 - **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.
 - **Fully portable** — nothing is written to `%APPDATA%`; one SQLite file (`SteamRouletteRust.db`) next to the `.exe` holds every image, preference and history record. Delete it to reset; copy it between PCs to carry your state. A legacy `rsg_exec.db` is migrated automatically on first launch.
