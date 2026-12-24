@@ -57,6 +57,9 @@ const ROW_H: f32 = 22.0;
 /// Mirrors the C# RECENT_WINDOW constant.
 const RECENT_WINDOW: usize = 5;
 
+/// Number of coloured segments on the prize-wheel roulette.
+const WHEEL_SEGS: usize = 16;
+
 fn dark_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals.panel_fill = BG;
     visuals.window_fill = BG;
@@ -146,6 +149,13 @@ struct RsgApp {
     cover_aspect: f32,
     /// Spin awaiting user confirmation (confirm modal); None when idle.
     confirm_pick: Option<SteamGame>,
+    /// Some while the 2-second wheel spin animation is running.
+    spin_start: Option<std::time::Instant>,
+    /// Total wheel rotation (radians) at which the winner's segment lands
+    /// under the top pointer; held at rest after the spin settles.
+    spin_final_angle: f32,
+    /// Segment index (0..WHEEL_SEGS) the winner lands on.
+    spin_winner_seg: usize,
     token_active: bool,
     /// Cached official names fetched from Steam (app_id -> name), overrides placeholders.
     name_cache: HashMap<i64, String>,
@@ -213,6 +223,9 @@ impl RsgApp {
             cover_tex: None,
             cover_aspect: 3840.0 / 1250.0, // library_hero.jpg default (~3.07:1)
             confirm_pick: None,
+            spin_start: None,
+            spin_final_angle: 0.0,
+            spin_winner_seg: 0,
             token_active: false,
             name_cache: HashMap::new(),
             names_backfill: None,
@@ -602,8 +615,8 @@ impl RsgApp {
     }
 
     fn spin(&mut self) {
-        if self.busy {
-            return; // re-entrancy guard (audit bug #2)
+        if self.busy || self.spin_start.is_some() {
+            return; // re-entrancy guard (audit bug #2) / wheel already spinning
         }
         let recent: HashSet<i64> = self.recent.iter().copied().collect();
         let pool: Vec<&SteamGame> = self
@@ -616,7 +629,6 @@ impl RsgApp {
             return;
         }
         // Avoid repeating the previous pick when possible.
-        // In-memory last winner (no DB round-trip per spin).
         let last_id = (self.cur_app_id > 0).then_some(self.cur_app_id);
         let mut idx = rand::random_range(0..pool.len());
         if pool.len() > 1 {
@@ -631,13 +643,17 @@ impl RsgApp {
         self.cur_name = pick.name.clone();
         self.cur_app_id = pick.app_id;
         self.set_cover_request(pick.app_id);
-        self.status = format!("Rolled: {} — confirm to launch.", pick.name);
-        self.spin_sel_app = Some(pick.app_id);
-        // The rolled game joins the Picked list immediately on spin.
-        self.picked.insert(pick.app_id);
-        self.persist_picked();
-        // Launch is NOT immediate: the user confirms via the modal prompt.
+        self.status = "Spinning the wheel...".into();
+        // Precompute where the wheel comes to rest: six full turns plus the
+        // offset that centers the winner's segment under the top pointer.
+        let w = rand::random_range(0..WHEEL_SEGS);
+        let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
+        self.spin_winner_seg = w;
+        self.spin_final_angle = std::f32::consts::TAU * 6.0 - w as f32 * seg;
+        // The winner waits here until the animation settles (2 s); the LAUNCH
+        // button arms only once the wheel stops (see the settle logic in ui()).
         self.confirm_pick = Some(pick);
+        self.spin_start = Some(std::time::Instant::now());
     }
 
     /// Commits a confirmed spin: records history and launches the game.
@@ -802,6 +818,23 @@ impl eframe::App for RsgApp {
         }
 
         let mut pending_toggle: Option<i64> = None;
+
+        // --- Wheel settle: when the 2-second spin animation ends, commit the
+        // winner (picked history + list highlight); keep repainting while the
+        // wheel turns.
+        if let Some(start) = self.spin_start {
+            if start.elapsed().as_secs_f32() >= 2.0 {
+                self.spin_start = None;
+                if let Some(pick) = self.confirm_pick.clone() {
+                    self.picked.insert(pick.app_id);
+                    self.persist_picked();
+                    self.spin_sel_app = Some(pick.app_id);
+                    self.status = format!("Rolled: {} — press LAUNCH to start.", pick.name);
+                }
+            } else {
+                root.ctx().request_repaint();
+            }
+        }
 
         // Menu bar with the status line merged into the same strip.
         egui::Panel::top("menu").show(root, |ui| {
@@ -1032,55 +1065,117 @@ impl eframe::App for RsgApp {
                 });
         }
 
-        // --- bottom bar: the big SPIN button pinned to the bottom edge.
-        egui::Panel::bottom("spin_bar").show(root, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(8.0);
-                let spin = ui.add(
-                    egui::Button::new(
-                        egui::RichText::new("SPIN").size(28.0).color(ACCENT),
-                    )
-                    .min_size(egui::vec2(240.0, 56.0)),
-                );
-                if spin.clicked() {
-                    self.spin();
-                }
-                ui.add_space(8.0);
-            });
-        });
-        // --- central (C# panelMain): cover art + game name / AppID on top,
-        //     SPIN button in the bottom bar beneath.
+        // --- central stage: the circular prize-wheel roulette replaces the
+        //     old cover display + SPIN button; LAUNCH sits bottom-right.
         egui::CentralPanel::default().show(root, |ui| {
-            // C# panelGameArea: cover zoomed to fill, name/AppID shown beneath.
             let avail = ui.available_size();
-            ui.vertical_centered(|ui| {
-                if let Some(tex) = self.cover_tex.as_ref() {
-                    // Fit inside the stage WITHOUT stretching: the display
-                    // size is computed from the art's true aspect ratio
-                    // (library_hero.jpg is ~3.07:1 ultra-wide).
-                    let aspect = self.cover_aspect;
-                    let max_w = avail.x;
-                    let max_h = (avail.y - 90.0).max(80.0);
-                    let mut size = egui::vec2(max_w, max_w / aspect);
-                    if size.y > max_h {
-                        size = egui::vec2(max_h * aspect, max_h);
+            // Square wheel area: as large as fits, minus room for the LAUNCH row.
+            let wheel_h = (avail.y - 56.0).max(120.0);
+            let (rect, response) =
+                ui.allocate_at_least(egui::vec2(avail.x, wheel_h), egui::Sense::click());
+            // The wheel itself is the spin trigger (replaces the old SPIN button).
+            if response.clicked() {
+                self.spin();
+            }
+            if response.hovered() && self.spin_start.is_none() && !self.busy {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let center = rect.center();
+            let radius = (rect.height() * 0.5 - 6.0).max(40.0);
+            let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
+            // Segment 0 is top-centered at rest; a settled spin parks the
+            // winner's segment under the top pointer instead.
+            let base = -std::f32::consts::FRAC_PI_2 - seg * 0.5;
+            // Current rotation: cubic ease-out over 2 s while spinning; at rest
+            // the winner stays parked under the pointer.
+            let angle = match self.spin_start {
+                Some(start) => {
+                    let t = (start.elapsed().as_secs_f32() / 2.0).min(1.0);
+                    self.spin_final_angle * (1.0 - (1.0 - t).powi(3))
+                }
+                None => {
+                    if self.confirm_pick.is_some() {
+                        self.spin_final_angle
+                    } else {
+                        0.0
                     }
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
-                            .max_size(size),
-                    );
+                }
+            };
+            let settled = self.confirm_pick.is_some() && self.spin_start.is_none();
+            for i in 0..WHEEL_SEGS {
+                let a0 = base + i as f32 * seg + angle;
+                let mut pts = Vec::with_capacity(7);
+                pts.push(center);
+                for k in 0..=5 {
+                    let a = a0 + seg * (k as f32 / 5.0);
+                    pts.push(center + egui::vec2(a.cos(), a.sin()) * radius);
+                }
+                let is_winner = settled && i == self.spin_winner_seg;
+                let fill = if is_winner {
+                    ACCENT
+                } else if i % 2 == 0 {
+                    ACCENT_DIM
                 } else {
-                    ui.add_space(60.0);
-                    ui.colored_label(MUTED, "No cover yet — SPIN to fetch one.");
-                }
-                if !self.cur_name.is_empty() {
-                    ui.colored_label(
-                        TEXT,
-                        egui::RichText::new(self.cur_name.clone()).strong().size(20.0),
-                    );
-                }
-                if self.cur_app_id > 0 {
-                    ui.colored_label(MUTED, format!("AppID: {}", self.cur_app_id));
+                    egui::Color32::from_rgb(0x0a, 0x30, 0x3e)
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    pts,
+                    fill,
+                    if is_winner {
+                        egui::Stroke::new(2.0, TEXT)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                ));
+            }
+            ui.painter()
+                .circle_stroke(center, radius + 3.0, egui::Stroke::new(1.5, ACCENT_DIM));
+            // Pointer triangle at the top edge, pointing down at the rim.
+            let top = egui::pos2(center.x, center.y - radius);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    top + egui::vec2(0.0, -18.0),
+                    top + egui::vec2(-10.0, -2.0),
+                    top + egui::vec2(10.0, -2.0),
+                ],
+                PICKED_ORANGE,
+                egui::Stroke::NONE,
+            ));
+            // Center hub: idle prompt / spin state / winner name + AppID.
+            let hub_r = (radius * 0.42).max(34.0);
+            ui.painter().circle_filled(center, hub_r, BG);
+            ui.painter()
+                .circle_stroke(center, hub_r, egui::Stroke::new(1.5, ACCENT_DIM));
+            let hub_text = if self.spin_start.is_some() {
+                "Spinning…".to_string()
+            } else if let Some(pick) = self.confirm_pick.as_ref() {
+                format!("{}\nAppID: {}", pick.name, pick.app_id)
+            } else {
+                "CLICK TO SPIN".to_string()
+            };
+            ui.put(
+                egui::Rect::from_center_size(center, egui::vec2(hub_r * 1.8, hub_r * 1.8)),
+                egui::Label::new(
+                    egui::RichText::new(hub_text).strong().size(14.0).color(TEXT),
+                )
+                .wrap(),
+            );
+            // LAUNCH button, bottom-right of the wheel: greyed while idle or
+            // spinning, highlighted once the animation settles; clicking it
+            // launches the selected game.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let launch = ui.add_enabled(
+                    settled,
+                    egui::Button::new(
+                        egui::RichText::new("LAUNCH")
+                            .strong()
+                            .size(20.0)
+                            .color(if settled { ACCENT } else { MUTED }),
+                    )
+                    .min_size(egui::vec2(180.0, 40.0)),
+                );
+                if launch.clicked() {
+                    self.confirm_spin();
                 }
             });
         });
@@ -1139,62 +1234,6 @@ impl eframe::App for RsgApp {
             self.show_about = open;
         }
 
-        // Spin confirmation prompt — the game is only launched after the user
-        // confirms; the modal shows the cover art, name and App ID.
-        if self.confirm_pick.is_some() {
-            let pick = self.confirm_pick.clone().expect("checked above");
-            let mut do_launch = false;
-            let mut do_cancel = false;
-            let modal_resp =
-                egui::Modal::new(egui::Id::unique("spin_confirm")).show(root.ctx(), |ui| {
-                    ui.vertical_centered(|ui| {
-                    ui.add_space(10.0);
-                    ui.colored_label(
-                        TEXT,
-                        egui::RichText::new(pick.name.clone()).strong().size(22.0),
-                    );
-                    ui.colored_label(MUTED, format!("AppID: {}", pick.app_id));
-                    ui.add_space(8.0);
-                    if let Some(tex) = self.cover_tex.as_ref() {
-                        let w = 320.0;
-                        let h = w / self.cover_aspect;
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            tex.id(),
-                            egui::vec2(w, h),
-                        )));
-                    } else {
-                        ui.add_space(70.0);
-                        ui.colored_label(MUTED, "Loading cover art...");
-                    }
-                    ui.add_space(10.0);
-                    ui.colored_label(MUTED, "Launch this game now?");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let launch = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("Launch").strong().color(ACCENT),
-                            )
-                            .min_size(egui::vec2(130.0, 34.0)),
-                        );
-                        let cancel =
-                            ui.add(egui::Button::new("Cancel").min_size(egui::vec2(130.0, 34.0)));
-                        if launch.clicked() {
-                            do_launch = true;
-                        }
-                        if cancel.clicked() {
-                            do_cancel = true;
-                        }
-                    });
-                });
-            });
-            if do_launch {
-                self.confirm_spin();
-            } else if do_cancel || modal_resp.should_close() {
-                // Esc / window-close also cancels the pending spin.
-                self.confirm_pick = None;
-                self.status = format!("Launch cancelled — {} was not started.", pick.name);
-            }
-        }
         // Right-click toggles exclusion (audit bug #1 fix: real list rows carry the
         // app id directly — no wrapped-line index mapping).
         if let Some(app_id) = pending_toggle {

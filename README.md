@@ -7,14 +7,13 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 ## Features
 
 - **Auto-scan on launch** — finds Steam installations via the Windows registry and enumerates owned apps from `appmanifest_*.acf` files in every library.
-- **Spin** — pick a random game from your library and launch it with `steam://run/<appid>`.
+- **Roulette wheel spin** — click the large prize wheel in the centre: it spins for 2 seconds with a decelerating ease-out and highlights the winning segment under the top pointer.
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
-- **Spin confirmation** — spinning never launches a game immediately; a confirmation dialog shows the game name, App ID and cover art, and the game only starts when you confirm (Esc or closing it cancels).
-- **Selection-driven cover preview** — selecting a game in either list (Picked or All Games) updates the central cover area.
-- **Selection memory** — the last game selected before closing is remembered and re-highlighted (cover preview included) on the next launch.
+- **Launch button** — the spin never launches a game by itself: once the wheel stops, the greyed-out LAUNCH button at the wheel's bottom-right lights up; clicking it starts the selected game via `steam://run/<appid>`.
+- **Selection memory** — the last game selected before closing is remembered and re-highlighted on the next launch.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
-- **Arrow-key navigation** — Up/Down move the selection in the list you last clicked (defaults to All Games); the selection scrolls into view and updates the cover area.
+- **Arrow-key navigation** — Up/Down move the selection in the list you last clicked (defaults to All Games); the selection scrolls into view.
 - **Unresolved names highlighted** — entries whose name hasn't been resolved yet (e.g. "AppID 362890") render in red bold in both lists until the background backfill replaces them.
 - **Row logos** — each list row shows a small Steam logo capsule (Steam-client style) instead of a number; logos are downloaded, downscaled and cached in SQLite by a background worker that runs at the **lowest network priority** — it yields whenever a cover/hero image is being fetched, so cover art always loads first.
 - **Versioned executable** — the exe carries a Windows version resource (file version, product name, company *SakiSkai*, language English/US) stamped at build time; the window title and About window (F1) fetch the latest GitHub release version at runtime, and release artifacts are named `SteamRouletteRust_<version>.exe`.
