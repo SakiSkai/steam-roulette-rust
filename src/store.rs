@@ -54,9 +54,13 @@ impl Store {
              CREATE TABLE IF NOT EXISTS excluded_games (
                  app_id INTEGER PRIMARY KEY
              );
-             CREATE TABLE IF NOT EXISTS preferences (
+            CREATE TABLE IF NOT EXISTS preferences (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS game_names (
+                 app_id INTEGER PRIMARY KEY,
+                 name    TEXT NOT NULL
              );",
         )
         .expect("SQLite schema creation failed");
@@ -162,6 +166,29 @@ impl Store {
                 params![PANEL_STATE_KEY, json],
             );
         }
+    }
+
+    // ---- fetched game names (placeholder-name backfill cache) ----
+
+    pub fn load_names(&self) -> std::collections::HashMap<i64, String> {
+        let Ok(mut rows) = self.conn.prepare("SELECT app_id, name FROM game_names") else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(map) = rows
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+        else {
+            return std::collections::HashMap::new();
+        };
+        map
+    }
+
+    pub fn save_name(&self, app_id: i64, name: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO game_names (app_id, name) VALUES (?1, ?2)
+             ON CONFLICT(app_id) DO UPDATE SET name = excluded.name",
+            params![app_id, name],
+        );
     }
 }
 

@@ -216,7 +216,7 @@ fn extract_game_name_from_manifest(manifest_path: &Path, app_id: i64) -> String 
     let Ok(bytes) = fs::read(manifest_path) else {
         return fallback;
     };
-    let content = String::from_utf8_lossy(&bytes);
+    let content = decode_manifest_bytes(&bytes);
     for line in content.lines() {
         let trimmed = line.trim();
         let Some(idx) = trimmed.find("\"name\"") else { continue };
@@ -233,6 +233,21 @@ fn extract_game_name_from_manifest(manifest_path: &Path, app_id: i64) -> String 
         }
     }
     fallback
+}
+
+/// Decode raw manifest bytes: UTF-16LE when the file starts with the FF FE BOM,
+/// otherwise UTF-8 (lossy). Fixes mojibake from Valve's UTF-16 manifests.
+fn decode_manifest_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let mut units: Vec<u16> = Vec::with_capacity(rest.len() / 2);
+        let mut chunks = rest.chunks_exact(2);
+        for pair in &mut chunks {
+            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 /// Is steam.exe currently running? (tasklist filter; CREATE_NO_WINDOW so no console flashes.)

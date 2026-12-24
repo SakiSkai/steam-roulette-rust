@@ -39,3 +39,23 @@ pub fn fetch_cover_bytes(app_id: i64) -> Option<Vec<u8>> {
 
     Some(bytes)
 }
+
+/// Fetches the official game name for an app id from the Steam store API.
+/// Best-effort: `None` means "keep the local/placeholder name".
+pub fn fetch_app_name(app_id: i64) -> Option<String> {
+    let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&l=english");
+    let bytes = agent()
+        .get(&url)
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_vec()
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let entry = value.get(app_id.to_string())?;
+    let success = entry.get("success")?.as_bool().unwrap_or(false);
+    if !success {
+        return None;
+    }
+    entry.get("data")?.get("name")?.as_str().map(str::to_owned)
+}

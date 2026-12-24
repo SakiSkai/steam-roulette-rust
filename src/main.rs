@@ -15,7 +15,9 @@ mod cover;
 mod engine;
 mod store;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -109,6 +111,10 @@ struct RsgApp {
     /// Spin awaiting user confirmation (confirm modal); None when idle.
     confirm_pick: Option<SteamGame>,
     token_active: bool,
+    /// Cached official names fetched from Steam (app_id -> name), overrides placeholders.
+    name_cache: HashMap<i64, String>,
+    /// Receiver for the detached name-backfill worker; None when idle.
+    names_backfill: Option<mpsc::Receiver<(i64, String)>>,
 }
 
 impl RsgApp {
@@ -135,9 +141,12 @@ impl RsgApp {
             cover_tex: None,
             confirm_pick: None,
             token_active: false,
+            name_cache: HashMap::new(),
+            names_backfill: None,
         };
         app.excluded = app.store.load_excluded();
         app.picked = app.store.load_picked();
+        app.name_cache = app.store.load_names();
         app.restore_last_spin();
         app
     }
@@ -230,6 +239,16 @@ impl RsgApp {
                 let mut games = result.games;
                 games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 self.games = games;
+                // Startup name override: prefer stored official names where the
+                // manifest produced a placeholder.
+                for g in &mut self.games {
+                    if is_placeholder_name(&g.name) {
+                        if let Some(n) = self.name_cache.get(&g.app_id) {
+                            g.name = n.clone();
+                        }
+                    }
+                }
+                self.spawn_name_backfill();
                 self.picked_sel = None;
                 self.all_sel = None;
                 self.status = format!(
@@ -245,6 +264,76 @@ impl RsgApp {
             }
         }
         self.busy = false;
+    }
+
+    /// Spawns ONE detached worker that fetches official names for games whose
+    /// names look like placeholders (~750ms between requests). Guard: never
+    /// respawns while a worker is still running (receiver is Some).
+    fn spawn_name_backfill(&mut self) {
+        if self.names_backfill.is_some() {
+            return;
+        }
+        let ids: Vec<i64> = self
+            .games
+            .iter()
+            .filter(|g| is_placeholder_name(&g.name))
+            .map(|g| g.app_id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<(i64, String)>();
+        let spawned = std::thread::Builder::new()
+            .name("name-backfill".into())
+            .spawn(move || {
+                for id in ids {
+                    std::thread::sleep(Duration::from_millis(750));
+                    if let Some(name) = cover::fetch_app_name(id) {
+                        if tx.send((id, name)).is_err() {
+                            break; // UI gone
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        if spawned {
+            self.names_backfill = Some(rx);
+        }
+    }
+
+    /// Drains backfill results into the in-memory game list, the current-pick
+    /// display and the SQLite names cache. Returns true when anything arrived.
+    fn drain_names(&mut self) -> bool {
+        let Some(rx) = &self.names_backfill else {
+            return false;
+        };
+        let mut pending: Vec<(i64, String)> = Vec::new();
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(pair) => pending.push(pair),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        let got = !pending.is_empty();
+        for (id, name) in pending {
+            if let Some(g) = self.games.iter_mut().find(|g| g.app_id == id) {
+                g.name = name.clone();
+            }
+            if self.cur_app_id == id {
+                self.cur_name = name.clone();
+            }
+            self.store.save_name(id, &name);
+            self.name_cache.insert(id, name);
+        }
+        if finished {
+            self.names_backfill = None;
+        }
+        got
     }
 
     fn spin(&mut self) {
@@ -346,6 +435,10 @@ impl eframe::App for RsgApp {
         if self.need_autoscan {
             self.need_autoscan = false;
             self.rescan();
+        }
+        // Pull live name-backfill results; repaint so list rows update promptly.
+        if self.drain_names() {
+            root.ctx().request_repaint();
         }
 
         // Keyboard shortcuts: R / F5 re-scan, F1 opens About. The app has no
@@ -619,6 +712,19 @@ impl eframe::App for RsgApp {
             }
             self.persist_exclusions();
         }
+    }
+}
+
+/// Placeholder display name needing a name backfill: empty, matching
+/// ^appid_\d+$ (ASCII case-insensitive), or containing a U+FFFD replacement char.
+fn is_placeholder_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.contains('\u{FFFD}') {
+        return true;
+    }
+    match t.get(..6) {
+        Some(head) => head.eq_ignore_ascii_case("appid_") && t[6..].bytes().all(|b| b.is_ascii_digit()),
+        None => false,
     }
 }
 
