@@ -158,8 +158,12 @@ struct RsgApp {
 }
 
 impl RsgApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, scale: f32) -> Self {
         cc.egui_ctx.set_visuals(dark_visuals(egui::Visuals::dark()));
+        // Fit-to-screen scaling: the window is created scale× larger in
+        // physical pixels, so the logical layout always sees exactly
+        // 1024×768 points (static 4:3) on any monitor resolution.
+        cc.egui_ctx.set_pixels_per_point(scale);
         // Text labels must not swallow clicks: egui's default style makes
         // Labels selectable, so a click on a game's name was consumed by the
         // label instead of reaching the row's Sense::click() underneath.
@@ -245,7 +249,7 @@ impl RsgApp {
         self.cover_tex = None; // avoid showing the previous game's cover while fetching
         self.token_active = true;
         // Cache hit in the SQLite db: nothing to fetch.
-        if self.store.load_image(app_id).is_some() {
+        if self.store.load_hero(app_id).is_some() {
             self.cover_ready.store(true, Ordering::Relaxed);
             return;
         }
@@ -257,8 +261,8 @@ impl RsgApp {
         std::thread::Builder::new()
             .name("cover-fetch".into())
             .spawn(move || {
-                if let Some(bytes) = cover::fetch_cover_bytes(app_id) {
-                    store::Store::open().save_image(app_id, &bytes);
+                if let Some(bytes) = cover::fetch_hero_bytes(app_id) {
+                    store::Store::open().save_hero(app_id, &bytes);
                 }
                 ready.store(true, Ordering::Relaxed);
             })
@@ -271,7 +275,7 @@ impl RsgApp {
             return;
         }
         let Some(app_id) = self.cover_app_id else { return };
-        let Some(bytes) = self.store.load_image(app_id) else { return };
+        let Some(bytes) = self.store.load_hero(app_id) else { return };
         let Ok(img) = image::load_from_memory(&bytes) else { return };
         let rgba = img.to_rgba8();
         let col = egui::ColorImage::from_rgba_unmultiplied(
@@ -745,8 +749,8 @@ impl eframe::App for RsgApp {
             });
         });
 
-        // --- bottom: the two game lists side by side (C# gameListLayout:
-        // Dock=Bottom, 180px tall, two 50% columns).
+        // --- left side rails: Picked stacked over All Games (4:3 redesign,
+        // fixed 340px rail; both lists always show their scrollbars).
         {
             let picked_rows: Vec<GameRow> = self
                 .games
@@ -808,57 +812,65 @@ impl eframe::App for RsgApp {
             }
             let before_picked = self.picked_sel;
             let before_all = self.all_sel;
-            egui::Panel::bottom("lists")
-                .resizable(true)
-                .default_size(180.0)
+            egui::Panel::left("lists")
+                .resizable(false)
+                .default_size(340.0)
                 .show(root, |ui| {
-                    ui.columns(2, |ui| {
-                        let mut sel = self.picked_sel;
-                        list_panel(
-                            &mut ui[0],
-                            "Picked",
-                            &picked_rows,
-                            PICKED_ORANGE,
-                            &mut sel,
-                            &mut pending_toggle,
-                            &self.row_textures,
-                            &self.placeholder_icon,
-                            arrow_scroll && self.nav_picked,
-                        );
-                        self.picked_sel = sel;
-                        let mut sel = self.all_sel;
-                        list_panel(
-                            &mut ui[1],
-                            "All Games",
-                            &all_rows,
-                            ACCENT,
-                            &mut sel,
-                            &mut pending_toggle,
-                            &self.row_textures,
-                            &self.placeholder_icon,
-                            arrow_scroll && !self.nav_picked,
-                        );
-                        self.all_sel = sel;
-                        // Clicking a row retargets arrow-key navigation to
-                        // that list (only user clicks change the selection
-                        // between the capture above and here).
-                        if self.picked_sel.is_some() && self.picked_sel != before_picked {
-                            self.nav_picked = true;
-                        } else if self.all_sel.is_some() && self.all_sel != before_all {
-                            self.nav_picked = false;
+                    // Picked rail on top (~42% of the height); All Games fills
+                    // the rest — both span the full 340px rail width.
+                    let h = (ui.available_height() * 0.42).max(140.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            let mut sel = self.picked_sel;
+                            list_panel(
+                                ui,
+                                "Picked",
+                                &picked_rows,
+                                PICKED_ORANGE,
+                                &mut sel,
+                                &mut pending_toggle,
+                                &self.row_textures,
+                                &self.placeholder_icon,
+                                arrow_scroll && self.nav_picked,
+                            );
+                            self.picked_sel = sel;
+                        },
+                    );
+                    ui.separator();
+                    let mut sel = self.all_sel;
+                    list_panel(
+                        ui,
+                        "All Games",
+                        &all_rows,
+                        ACCENT,
+                        &mut sel,
+                        &mut pending_toggle,
+                        &self.row_textures,
+                        &self.placeholder_icon,
+                        arrow_scroll && !self.nav_picked,
+                    );
+                    self.all_sel = sel;
+                    // Clicking a row retargets arrow-key navigation to
+                    // that list (only user clicks change the selection
+                    // between the capture above and here).
+                    if self.picked_sel.is_some() && self.picked_sel != before_picked {
+                        self.nav_picked = true;
+                    } else if self.all_sel.is_some() && self.all_sel != before_all {
+                        self.nav_picked = false;
+                    }
+                    // Selecting a row updates the central cover/name area.
+                    if let Some(i) = self.picked_sel {
+                        if let Some(row) = picked_rows.get(i) {
+                            self.show_app(row.app_id);
                         }
-                        // Selecting a row updates the central cover/name area.
-                        if let Some(i) = self.picked_sel {
-                            if let Some(row) = picked_rows.get(i) {
-                                self.show_app(row.app_id);
-                            }
+                    }
+                    if let Some(i) = self.all_sel {
+                        if let Some(row) = all_rows.get(i) {
+                            self.show_app(row.app_id);
                         }
-                        if let Some(i) = self.all_sel {
-                            if let Some(row) = all_rows.get(i) {
-                                self.show_app(row.app_id);
-                            }
-                        }
-                    });
+                    }
                 });
         }
 
@@ -882,11 +894,13 @@ impl eframe::App for RsgApp {
             let avail = ui.available_size();
             ui.vertical_centered(|ui| {
                 if let Some(tex) = self.cover_tex.as_ref() {
-                    let img_h = (avail.y - 80.0).max(60.0);
+                    // Ultra-wide library-hero art: fills the stage width,
+                    // aspect preserved (typically ~3:1, fits 4:3 neatly).
+                    let max_h = (avail.y - 90.0).max(80.0);
                     ui.add(
                         egui::Image::new(egui::load::SizedTexture::new(
                             tex.id(),
-                            egui::vec2(avail.x * 0.7, img_h),
+                            egui::vec2(avail.x, max_h),
                         ))
                         .maintain_aspect_ratio(true)
                         .max_size(egui::vec2(avail.x, avail.y)),
@@ -1096,18 +1110,54 @@ fn tags_for(excluded: &HashSet<i64>, recent: &VecDeque<i64>, app_id: i64) -> Str
     s
 }
 
+// ---- Win32 DPI / monitor queries (zero-dependency FFI) ----
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDpiAwarenessContext(value: *const std::ffi::c_void) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+/// Puts the process into per-monitor-v2 DPI awareness up front so
+/// GetSystemMetrics reports true physical pixels (a DPI-unaware process
+/// would get Windows-virtualised, scaled sizes instead).
+fn set_dpi_awareness() {
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    unsafe {
+        // Best-effort: fails harmlessly if awareness is already set.
+        let _ = SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2 as *const std::ffi::c_void);
+    }
+}
+
+/// Primary monitor size in physical pixels (1920×1080 fallback).
+fn primary_monitor_size() -> (f32, f32) {
+    let w = unsafe { GetSystemMetrics(0) };
+    let h = unsafe { GetSystemMetrics(1) };
+    if w > 0 && h > 0 {
+        (w as f32, h as f32)
+    } else {
+        (1920.0, 1080.0)
+    }
+}
+
 fn main() -> eframe::Result {
+    set_dpi_awareness();
+    let (screen_w, screen_h) = primary_monitor_size();
+    // Fit-to-screen: the window is always ~60% W × 80% H of the primary
+    // monitor, while the logical layout stays a static 1024×768 (4:3).
+    // 2560×1440 → scale 1.5 → 1536×1152 physical; 1920×1080 → 1.125.
+    let scale = (0.8 * (screen_w / 1024.0).min(screen_h / 768.0)).clamp(0.5, 4.0);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 700.0])
-            .with_min_inner_size([640.0, 480.0])
+            .with_inner_size([1024.0 * scale, 768.0 * scale])
+            .with_resizable(false)
             .with_title(format!("Steam Roulette {VERSION}")),
         ..Default::default()
     };
     eframe::run_native(
         "Steam Roulette",
         options,
-        Box::new(|cc| Ok(Box::new(RsgApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RsgApp::new(cc, scale)))),
     )
 }

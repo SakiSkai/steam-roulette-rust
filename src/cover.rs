@@ -126,3 +126,21 @@ fn fetch_square_banner(app_id: i64) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
     let (w, h) = (rgba.width(), rgba.height());
     Some((buf, rgba.into_raw(), w, h))
 }
+
+/// Fetches the ultra-wide "library background" for an app
+/// (`library_hero.jpg`, typically 3840×1250 — the centre-stage art of the
+/// 4:3 redesign). Best-effort: `None` means "show no cover".
+pub fn fetch_hero_bytes(app_id: i64) -> Option<Vec<u8>> {
+    let url = format!(
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
+    );
+    let bytes = agent()
+        .get(&url)
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_vec()
+        .ok()
+        .filter(|b| !b.is_empty())?;
+    Some(bytes)
+}

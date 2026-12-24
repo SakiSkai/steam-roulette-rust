@@ -69,6 +69,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS app_icons (
                 app_id INTEGER PRIMARY KEY,
                 data    BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hero_images (
+                app_id INTEGER PRIMARY KEY,
+                data    BLOB NOT NULL
             );",
         )
         .expect("SQLite schema creation failed");
@@ -79,25 +83,30 @@ impl Store {
             .unwrap_or(0);
         if version < 1 {
             let _ = conn.execute("DELETE FROM app_icons", []);
-            let _ = conn.execute("PRAGMA user_version = 1", []);
+        }
+        if version < 2 {
+            // One-time purge: the centre stage now caches ultra-wide
+            // library_hero.jpg art instead of the old header.jpg covers.
+            let _ = conn.execute("DELETE FROM images", []);
+            let _ = conn.execute("PRAGMA user_version = 2", []);
         }
         Self { conn }
     }
 
-    // ---- cover images ----
+    // ---- hero (ultra-wide library background) images ----
 
-    pub fn save_image(&self, app_id: i64, bytes: &[u8]) {
+    pub fn save_hero(&self, app_id: i64, bytes: &[u8]) {
         let _ = self.conn.execute(
-            "INSERT INTO images (app_id, data) VALUES (?1, ?2)
+            "INSERT INTO hero_images (app_id, data) VALUES (?1, ?2)
              ON CONFLICT(app_id) DO UPDATE SET data = excluded.data",
             params![app_id, bytes],
         );
     }
 
-    pub fn load_image(&self, app_id: i64) -> Option<Vec<u8>> {
+    pub fn load_hero(&self, app_id: i64) -> Option<Vec<u8>> {
         self.conn
             .query_row(
-                "SELECT data FROM images WHERE app_id = ?1",
+                "SELECT data FROM hero_images WHERE app_id = ?1",
                 params![app_id],
                 |row| row.get(0),
             )
