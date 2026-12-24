@@ -1072,40 +1072,46 @@ impl eframe::App for RsgApp {
                 });
         }
 
-        // --- central stage: dimmed hero-cover backdrop + compact casino
-        //     roulette wheel; SPIN/LAUNCH button pinned bottom-right.
+        // --- central stage: cover art + name/AppID at the top (C# panelGameArea
+        //     style), compact casino roulette wheel pinned bottom-centre, and
+        //     the SPIN/LAUNCH button pinned bottom-right.
         egui::CentralPanel::default().show(root, |ui| {
             let panel = ui.max_rect();
-            // Library backdrop: the current cover image cropped-to-cover behind
-            // everything and dimmed so the wheel stays readable.
-            if let Some(tex) = &self.cover_tex {
-                let want = panel.width() / panel.height().max(1.0);
-                let aspect = self.cover_aspect.max(0.01);
-                let uv = if aspect > want {
-                    let c = want / aspect;
-                    egui::Rect::from_min_max(
-                        egui::pos2((1.0 - c) * 0.5, 0.0),
-                        egui::pos2((1.0 + c) * 0.5, 1.0),
-                    )
+            // Top block: cover fitted to its true aspect ratio, then the game
+            // name + AppID beneath, anchored to the top like the old stage.
+            ui.vertical_centered(|ui| {
+                ui.add_space(6.0);
+                if let Some(tex) = &self.cover_tex {
+                    let aspect = self.cover_aspect.max(0.01);
+                    let max_w = (panel.width() - 16.0).max(40.0);
+                    let max_h = (panel.height() - 420.0).clamp(60.0, 300.0);
+                    let mut size = egui::vec2(max_w, max_w / aspect);
+                    if size.y > max_h {
+                        size = egui::vec2(max_h * aspect, max_h);
+                    }
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                            .max_size(size),
+                    );
                 } else {
-                    let r = aspect / want;
-                    egui::Rect::from_min_max(
-                        egui::pos2(0.0, (1.0 - r) * 0.5),
-                        egui::pos2(1.0, (1.0 + r) * 0.5),
-                    )
-                };
-                ui.painter().image(tex.id(), panel, uv, egui::Color32::WHITE);
-                ui.painter()
-                    .rect_filled(panel, 0.0, egui::Color32::from_black_alpha(178));
-            }
-            // Compact wheel: capped diameter, centred above the button row.
-            let area = egui::Rect::from_min_size(
-                panel.min,
-                egui::vec2(panel.width(), (panel.height() - 64.0).max(80.0)),
-            );
-            let radius = (area.width().min(area.height()) * 0.5 - 14.0).clamp(60.0, 160.0);
+                    ui.add_space(48.0);
+                    ui.colored_label(MUTED, "No cover yet — SPIN to fetch one.");
+                }
+                if !self.cur_name.is_empty() {
+                    ui.colored_label(
+                        TEXT,
+                        egui::RichText::new(self.cur_name.clone()).strong().size(20.0),
+                    );
+                }
+                if self.cur_app_id > 0 {
+                    ui.colored_label(MUTED, format!("AppID: {}", self.cur_app_id));
+                }
+            });
+            // Compact wheel, bottom-centre: capped diameter, click to spin.
+            let radius = (panel.height() - 320.0).clamp(60.0, 160.0);
+            let center = egui::pos2(panel.center().x, panel.bottom() - radius - 26.0);
             let wheel_rect = egui::Rect::from_center_size(
-                area.center(),
+                center,
                 egui::vec2((radius + 14.0) * 2.0, (radius + 14.0) * 2.0),
             );
             let wheel_resp = ui.allocate_rect(wheel_rect, egui::Sense::click());
@@ -1115,7 +1121,6 @@ impl eframe::App for RsgApp {
             if wheel_resp.hovered() && self.spin_start.is_none() && !self.busy {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let center = wheel_rect.center();
             let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
             // Segment 0 is top-centered at rest; a settled spin parks the
             // winner's segment under the top pointer instead.
@@ -1193,50 +1198,27 @@ impl eframe::App for RsgApp {
                 egui::Stroke::new(1.0, GOLD_DIM),
             ));
             ui.painter().circle_filled(top + egui::vec2(0.0, 7.0), 5.0, TEXT);
-            // Center hub: idle prompt / spin state / winner name + AppID.
+            // Center hub: idle prompt / spin state / armed state. The game name
+            // and AppID live in the top block, so the hub stays minimal.
             let hub_r = (radius * 0.34).max(30.0);
             ui.painter().circle_filled(center, hub_r + 3.0, BRASS);
             ui.painter().circle_filled(center, hub_r, BG);
             ui.painter()
                 .circle_stroke(center, hub_r, egui::Stroke::new(1.5, GOLD));
-            // Hub text: hand-wrapped centred lines via painter.text (a wrapped
-            // Label gets justified-stretched inside the small hub circle).
-            let hub_lines: Vec<String> = if self.spin_start.is_some() {
-                vec!["Spinning…".to_string()]
-            } else if let Some(pick) = self.confirm_pick.as_ref() {
-                let mut lines = Vec::new();
-                let mut cur = String::new();
-                for word in pick.name.split_whitespace() {
-                    if cur.is_empty() {
-                        cur = word.to_string();
-                    } else if cur.chars().count() + 1 + word.chars().count() <= 16 {
-                        cur.push(' ');
-                        cur.push_str(word);
-                    } else {
-                        lines.push(std::mem::take(&mut cur));
-                        cur = word.to_string();
-                    }
-                }
-                if !cur.is_empty() {
-                    lines.push(cur);
-                }
-                lines.truncate(3);
-                lines.push(format!("AppID: {}", pick.app_id));
-                lines
+            let hub_text = if self.spin_start.is_some() {
+                "Spinning…"
+            } else if settled {
+                "READY"
             } else {
-                vec!["CLICK TO SPIN".to_string()]
+                "CLICK TO SPIN"
             };
-            let line_h = 17.0;
-            let y0 = center.y - (hub_lines.len() as f32 - 1.0) * 0.5 * line_h;
-            for (i, line) in hub_lines.iter().enumerate() {
-                ui.painter().text(
-                    egui::pos2(center.x, y0 + i as f32 * line_h),
-                    egui::Align2::CENTER_CENTER,
-                    line,
-                    egui::FontId::proportional(14.0),
-                    TEXT,
-                );
-            }
+            ui.painter().text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                hub_text,
+                egui::FontId::proportional(14.0),
+                TEXT,
+            );
             // SPIN / LAUNCH button, pinned bottom-right: SPIN while idle,
             // greyed while spinning, arms as LAUNCH once the wheel settles.
             let (label, armed) = if self.spin_start.is_some() {
