@@ -33,10 +33,11 @@ jobs:
         shell: pwsh
         run: |
           $base = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $pattern = '^v' + [regex]::Escape($base) + '\.(\d+)$'
           $highest = 0
           git tag -l "v$base.*" | ForEach-Object {
-            if ($_ -match "^v[regex]::Escape($base)\.(\d+)$") { [int]$Matches[1] }
-          } | ForEach-Object { if ($_ -gt $highest) { $highest = $_ } }
+            if ($_ -match $pattern) { $n = [int]$Matches[1]; if ($n -gt $highest) { $highest = $n } }
+          }
           "tag=v$base.$($highest + 1)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Stage artifact
