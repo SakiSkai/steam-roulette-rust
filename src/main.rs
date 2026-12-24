@@ -1150,10 +1150,11 @@ fn primary_monitor_size() -> (f32, f32) {
 fn main() -> eframe::Result {
     set_dpi_awareness();
     let (screen_w, screen_h) = primary_monitor_size();
-    // Fit-to-screen: the window is always ~60% W × 80% H of the primary
-    // monitor, while the logical layout stays a static 1024×768 (4:3).
-    // 2560×1440 → scale 1.5 → 1536×1152 physical; 1920×1080 → 1.125.
-    let scale = (0.8 * (screen_w / 1024.0).min(screen_h / 768.0)).clamp(0.5, 4.0);
+    // Fit-to-screen: the window always occupies ~50% of the primary
+    // monitor (constraining dimension), while the logical layout stays a
+    // static 1024×768 (4:3) with the 340 px left rail keeping its ⅓ share.
+    // 2560×1440 → scale 0.9375 → 960×720 physical; 1920×1080 → 0.703 → 720×540.
+    let scale = (0.5 * (screen_w / 1024.0).min(screen_h / 768.0)).clamp(0.5, 4.0);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
