@@ -44,6 +44,9 @@ impl Store {
             eprintln!("could not open {}: {e}", path.display());
             Connection::open_in_memory().expect("in-memory SQLite always works")
         });
+        // The DB doubles as a regenerable network cache; NORMAL sync skips
+        // the fsync per write so backfill saves never hitch the UI thread.
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS images (
                  app_id INTEGER PRIMARY KEY,

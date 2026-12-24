@@ -153,6 +153,8 @@ struct RsgApp {
     search_last: String,
     /// True while the search box holds keyboard focus (gates global shortcuts).
     search_focused: bool,
+    /// Throttle gate for draining background workers into the UI.
+    last_drain: std::time::Instant,
 }
 
 impl RsgApp {
@@ -192,6 +194,7 @@ impl RsgApp {
             search: String::new(),
             search_last: String::new(),
             search_focused: false,
+            last_drain: std::time::Instant::now(),
         };
         app.excluded = app.store.load_excluded();
         app.picked = app.store.load_picked();
@@ -659,12 +662,16 @@ impl eframe::App for RsgApp {
             self.need_autoscan = false;
             self.rescan();
         }
-        // Pull live backfill results (names + row icons); repaint so list
-        // rows update promptly.
-        let got_names = self.drain_names();
-        let got_icons = self.drain_icons(root.ctx());
-        if got_names || got_icons {
-            root.ctx().request_repaint();
+        // Pull live backfill results (names + row icons), but at most every
+        // 400 ms: the full UI re-render is the expensive part, so batch
+        // arrivals instead of repainting once per message.
+        if self.last_drain.elapsed() >= Duration::from_millis(400) {
+            self.last_drain = std::time::Instant::now();
+            let got_names = self.drain_names();
+            let got_icons = self.drain_icons(root.ctx());
+            if got_names || got_icons {
+                root.ctx().request_repaint();
+            }
         }
 
         // Keyboard shortcuts: R / F5 re-scan, F1 opens About. Disabled while
@@ -740,7 +747,7 @@ impl eframe::App for RsgApp {
             let picked_rows: Vec<GameRow> = self
                 .games
                 .iter()
-                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
+                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query) || g.app_id.to_string().contains(&query))
                 .filter(|g| self.picked.contains(&g.app_id))
                 .map(|g| GameRow {
                     display: format!(
@@ -754,7 +761,7 @@ impl eframe::App for RsgApp {
             let all_rows: Vec<GameRow> = self
                 .games
                 .iter()
-                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
+                .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query) || g.app_id.to_string().contains(&query))
                 .filter(|g| !self.picked.contains(&g.app_id))
                 .map(|g| GameRow {
                     display: format!("{}{}", g.name, tags_for(&self.excluded, &self.recent, g.app_id)),
