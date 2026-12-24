@@ -1,20 +1,23 @@
-// Portable persistence for Steam Roulette: everything lives next to the .exe.
+// Portable persistence for Steam Roulette, backed by a single SQLite database
+// that sits next to the .exe (`rsg_exec.db`). The file is created on first
+// launch if it does not exist; the app never touches %APPDATA%.
 //
-// - State files (picked_games.json, excluded_ids.json,
-//   panel_game_area_state.json) sit in the exe's own directory.
-// - Cover art is cached in <exe dir>\.imagecache.
+// Tables:
+//  - images(app_id PRIMARY KEY, data)        cover art blobs
+//  - picked_games(app_id PRIMARY KEY)        spin history
+//  - excluded_games(app_id PRIMARY KEY)      right-click exclusions
+//  - preferences(key PRIMARY KEY, value)     last-winner panel state, etc.
 //
 // Audit fixes baked in vs. the C# original:
 //  - Excluded games are now persisted (the C# original kept them in memory only).
 //  - Last-winner state is a typed struct, never parsed back out of label text.
-//  - picked_games.json stays format-compatible with the C# app (plain int array).
 
 use std::{
     collections::HashSet,
-    fs,
     path::PathBuf,
 };
 
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 /// Mirrors the C# `PanelGameAreaState` (PascalCase JSON keys) for cross-app compatibility.
@@ -25,68 +28,141 @@ pub struct PanelState {
     pub app_id: i64,
 }
 
+const PANEL_STATE_KEY: &str = "panel_game_area_state";
+
 pub struct Store {
-    dir: PathBuf,
+    conn: Connection,
 }
 
 impl Store {
-    /// Opens the portable state directory (the exe's own folder) and
-    /// creates the `.imagecache` subfolder for cover art.
+    /// Opens (creating it on first launch) the SQLite database next to the exe.
     pub fn open() -> Self {
-        let dir = state_dir();
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::create_dir_all(dir.join(".imagecache"));
-        Self { dir }
+        let path = db_path();
+        let conn = Connection::open(&path).unwrap_or_else(|e| {
+            // Extremely defensive fallback: an in-memory DB keeps the app usable.
+            eprintln!("could not open {}: {e}", path.display());
+            Connection::open_in_memory().expect("in-memory SQLite always works")
+        });
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS images (
+                 app_id INTEGER PRIMARY KEY,
+                 data    BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS picked_games (
+                 app_id INTEGER PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS excluded_games (
+                 app_id INTEGER PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS preferences (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )
+        .expect("SQLite schema creation failed");
+        Self { conn }
     }
 
-    pub fn images_dir(&self) -> PathBuf {
-        self.dir.join(".imagecache")
+    // ---- cover images ----
+
+    pub fn save_image(&self, app_id: i64, bytes: &[u8]) {
+        let _ = self.conn.execute(
+            "INSERT INTO images (app_id, data) VALUES (?1, ?2)
+             ON CONFLICT(app_id) DO UPDATE SET data = excluded.data",
+            params![app_id, bytes],
+        );
     }
 
-    fn path(&self, file: &str) -> PathBuf {
-        self.dir.join(file)
+    pub fn load_image(&self, app_id: i64) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT data FROM images WHERE app_id = ?1",
+                params![app_id],
+                |row| row.get(0),
+            )
+            .ok()
     }
 
-    /// Loads a JSON array of app ids; missing/corrupt file yields an empty set.
-    pub fn load_ids(&self, file: &str) -> HashSet<i64> {
-        match fs::read_to_string(self.path(file)) {
-            Ok(json) => serde_json::from_str::<Vec<i64>>(&json)
-                .map(|ids| ids.into_iter().collect())
-                .unwrap_or_default(),
-            Err(_) => HashSet::new(),
+    // ---- id sets ----
+
+    fn load_ids(&self, table: &str) -> HashSet<i64> {
+        // `table` is one of two compile-time constants, never user input.
+        let sql = format!("SELECT app_id FROM {table}");
+        let Ok(mut rows) = self.conn.prepare(&sql) else {
+            return HashSet::new();
+        };
+        let Ok(ids) = rows
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+        else {
+            return HashSet::new();
+        };
+        ids
+    }
+
+    fn save_ids(&self, table: &str, ids: &HashSet<i64>) {
+        // `table` is one of two compile-time constants, never user input.
+        let _ = self.conn.execute(&format!("DELETE FROM {table}"), []);
+        let mut stmt = match self
+            .conn
+            .prepare(&format!("INSERT OR IGNORE INTO {table} (app_id) VALUES (?1)"))
+        {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        for id in ids {
+            let _ = stmt.execute(params![id]);
         }
     }
 
-    /// Saves app ids as a stable (sorted) JSON array. Errors are non-fatal (best effort).
-    pub fn save_ids(&self, file: &str, ids: &HashSet<i64>) {
-        let mut sorted: Vec<i64> = ids.iter().copied().collect();
-        sorted.sort_unstable();
-        if let Ok(json) = serde_json::to_string_pretty(&sorted) {
-            let _ = fs::write(self.path(file), json);
-        }
+    pub fn load_picked(&self) -> HashSet<i64> {
+        self.load_ids("picked_games")
     }
+
+    pub fn save_picked(&self, ids: &HashSet<i64>) {
+        self.save_ids("picked_games", ids)
+    }
+
+    pub fn load_excluded(&self) -> HashSet<i64> {
+        self.load_ids("excluded_games")
+    }
+
+    pub fn save_excluded(&self, ids: &HashSet<i64>) {
+        self.save_ids("excluded_games", ids)
+    }
+
+    // ---- preferences ----
 
     pub fn load_panel_state(&self) -> Option<PanelState> {
-        let json = fs::read_to_string(self.path("panel_game_area_state.json")).ok()?;
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT value FROM preferences WHERE key = ?1",
+                params![PANEL_STATE_KEY],
+                |row| row.get(0),
+            )
+            .ok()?;
         serde_json::from_str(&json).ok()
     }
 
     pub fn save_panel_state(&self, state: &PanelState) {
-        if let Ok(json) = serde_json::to_string_pretty(state) {
-            let _ = fs::write(self.path("panel_game_area_state.json"), json);
+        if let Ok(json) = serde_json::to_string(state) {
+            let _ = self.conn.execute(
+                "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![PANEL_STATE_KEY, json],
+            );
         }
     }
 }
 
-/// The directory containing the running .exe — the app's portable home.
-/// Falls back to the current working directory only if the exe path
-/// cannot be determined.
-fn state_dir() -> PathBuf {
+/// The database file lives next to the running .exe — the app's portable home.
+fn db_path() -> PathBuf {
     match std::env::current_exe() {
         Ok(exe) => exe
             .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette")),
-        Err(_) => std::env::temp_dir().join("SteamRoulette"),
+            .map(|dir| dir.join("rsg_exec.db"))
+            .unwrap_or_else(|| std::env::temp_dir().join("SteamRoulette").join("rsg_exec.db")),
+        Err(_) => std::env::temp_dir().join("SteamRoulette").join("rsg_exec.db"),
     }
 }

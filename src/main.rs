@@ -5,9 +5,9 @@
 //   * SPIN re-entrancy guard (double-click can no longer launch two games)
 //   * launch uses registry-discovered Steam root + sleep on a background thread
 //   * exclusions persist across runs (C# kept them in memory only)
-//   * fully portable: all state (JSON + .imagecache) lives next to the exe
+//   * fully portable: one SQLite database (rsg_exec.db) next to the exe holds
+//     everything — images, spin history, exclusions, last winner
 //   * right-click exclusion carries the app id directly (no wrapped-line mapping bugs)
-//   * picked_games.json / panel_game_area_state.json keep the C# format
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -35,8 +35,6 @@ const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xee, 0xf5);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x7f, 0x8c, 0x9d);
 const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
 
-const EXCLUDED_FILE: &str = "excluded_ids.json";
-const PICKED_FILE: &str = "picked_games.json";
 /// Mirrors the C# RECENT_WINDOW constant.
 const RECENT_WINDOW: usize = 5;
 
@@ -125,18 +123,18 @@ impl RsgApp {
             token_active: false,
             fetch_cover: None,
         };
-        app.excluded = app.store.load_ids(EXCLUDED_FILE);
-        app.picked = app.store.load_ids(PICKED_FILE);
+        app.excluded = app.store.load_excluded();
+        app.picked = app.store.load_picked();
         app.restore_last_spin();
         app
     }
 
     fn persist_exclusions(&mut self) {
-        self.store.save_ids(EXCLUDED_FILE, &self.excluded);
+        self.store.save_excluded(&self.excluded);
     }
 
     fn persist_picked(&mut self) {
-        self.store.save_ids(PICKED_FILE, &self.picked);
+        self.store.save_picked(&self.picked);
     }
 
     fn restore_last_spin(&mut self) {
@@ -155,7 +153,11 @@ impl RsgApp {
         self.cover_app_id = Some(app_id);
         self.cover_tex = None; // avoid showing the previous game's cover while fetching
         self.token_active = true;
-        let cache = self.store.images_dir();
+        // Cache hit in the SQLite db: nothing to fetch.
+        if self.store.load_image(app_id).is_some() {
+            self.cover_ready.store(true, Ordering::Relaxed);
+            return;
+        }
         let ready = self.cover_ready.clone();
         // Serialise workers: only ever one fetch in flight.
         if let Some(handle) = self.fetch_cover.take() {
@@ -165,8 +167,11 @@ impl RsgApp {
             std::thread::Builder::new()
                 .name("cover-fetch".into())
                 .spawn(move || {
-                    // fetch_cover_bytes is cache-first and writes through on network hits.
-                    let _bytes = cover::fetch_cover_bytes(app_id, &cache);
+                    // Persist the downloaded bytes into the portable SQLite db
+                    // via a dedicated connection.
+                    if let Some(bytes) = cover::fetch_cover_bytes(app_id) {
+                        store::Store::open().save_image(app_id, &bytes);
+                    }
                     ready.store(true, Ordering::Relaxed);
                 })
                 .expect("spawn cover thread"),
@@ -179,8 +184,8 @@ impl RsgApp {
             return;
         }
         let Some(app_id) = self.cover_app_id else { return };
-        let path = self.store.images_dir().join(format!("{app_id}.jpg"));
-        let Ok(img) = image::open(&path) else { return };
+        let Some(bytes) = self.store.load_image(app_id) else { return };
+        let Ok(img) = image::load_from_memory(&bytes) else { return };
         let rgba = img.to_rgba8();
         let col = egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],

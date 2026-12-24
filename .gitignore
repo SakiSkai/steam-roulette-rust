@@ -8,8 +8,8 @@
 *.swp
 .DS_Store
 Thumbs.db
-# Portable runtime state created next to the exe
-.imagecache/
-picked_games.json
-excluded_ids.json
-panel_game_area_state.json
+# Portable runtime database created next to the exe
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

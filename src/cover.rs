@@ -1,29 +1,20 @@
-// Cover-art fetching with an on-disk cache in <exe dir>\.imagecache.
+// Cover-art fetching: returns the raw JPEG bytes for a Steam app's header
+// image (network only — the caller treats the SQLite store as the cache).
 //
 // Audit fixes baked in vs. the C# original:
-//  - Cache lives next to the exe in .imagecache (fully portable; nothing
-//    touches %APPDATA%), and the whole app's state travels with the binary.
 //  - Bytes are decoded fully into memory; no Image.FromFile-style file locks.
+//  - Nothing is written to %APPDATA%; the portable rsg_exec.db next to the
+//    exe is the only cache.
 
-use std::path::Path;
 use std::time::Duration;
 
 use crate::engine::cover_image_url;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Returns the raw image bytes for an app's header image: cache first, network fallback.
+/// Returns the raw image bytes for an app's header image.
 /// Best-effort: `None` means "show no cover".
-pub fn fetch_cover_bytes(app_id: i64, cache_dir: &Path) -> Option<Vec<u8>> {
-    let cache_path = cache_dir.join(format!("{}.jpg", app_id));
-
-    // Cache hit: read the whole file into memory (no lingering file handle).
-    if let Ok(bytes) = std::fs::read(&cache_path) {
-        if !bytes.is_empty() {
-            return Some(bytes);
-        }
-    }
-
+pub fn fetch_cover_bytes(app_id: i64) -> Option<Vec<u8>> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
         .build()
@@ -38,10 +29,6 @@ pub fn fetch_cover_bytes(app_id: i64, cache_dir: &Path) -> Option<Vec<u8>> {
         .read_to_vec()
         .ok()
         .filter(|b| !b.is_empty())?;
-
-    // Best-effort cache write so the next launch is offline-fast.
-    let _ = std::fs::create_dir_all(cache_dir);
-    let _ = std::fs::write(&cache_path, &bytes);
 
     Some(bytes)
 }
