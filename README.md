@@ -13,6 +13,8 @@ Scans your Steam libraries, lets you spin a random game from your collection, an
 - **Selection-driven cover preview** — selecting a game in either list (Picked or All Games) updates the central cover area.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
+- **Arrow-key navigation** — Up/Down move the selection in the list you last clicked (defaults to All Games); the selection scrolls into view and updates the cover area.
+- **Versioned executable** — the exe carries a Windows version resource (file version, product name, company *SakiSkai*, language English/US) stamped at build time; the About window (F1) shows the release version.
 - **Automatic name backfill** — entries whose local manifest only yielded a placeholder name (`appid_12345`) are resolved to their official Steam store names by a background worker; resolved names are cached in the database, so the list improves over time without ever blocking the UI.
 - **Cover art** — cover images are fetched on a background thread (the UI never blocks) and cached in the SQLite database next to the exe.
 - **Compact UI** — square-cornered windows and widgets, permanently visible scrollbars.

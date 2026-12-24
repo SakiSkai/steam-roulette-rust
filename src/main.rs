@@ -36,6 +36,11 @@ const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0xb3);
 const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xee, 0xf5);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x7f, 0x8c, 0x9d);
 const PICKED_ORANGE: egui::Color32 = egui::Color32::from_rgb(220, 140, 40);
+/// Effective release version. CI stamps `SGT_VERSION` with the computed
+/// release tag (e.g. 0.1.0.9); local builds fall back to the Cargo.toml
+/// version. Shown in the About window and embedded in the PE version
+/// resource by build.rs.
+const VERSION: &str = env!("SGT_VERSION");
 
 /// Mirrors the C# RECENT_WINDOW constant.
 const RECENT_WINDOW: usize = 5;
@@ -97,6 +102,8 @@ struct RsgApp {
     library_paths: Vec<String>,
     picked_sel: Option<usize>,
     all_sel: Option<usize>,
+    /// Which list the arrow keys navigate (true = Picked); retargeted on row click.
+    nav_picked: bool,
     status: String,
     busy: bool,
     need_autoscan: bool,
@@ -138,6 +145,7 @@ impl RsgApp {
             library_paths: Vec::new(),
             picked_sel: None,
             all_sel: None,
+            nav_picked: false,
             status: "Scanning for Steam libraries...".into(),
             busy: false,
             need_autoscan: true,
@@ -415,6 +423,7 @@ fn list_panel(
     accent: egui::Color32,
     sel: &mut Option<usize>,
     pending: &mut Option<i64>,
+    scroll_sel: bool,
 ) {
     ui.horizontal(|ui| {
         ui.colored_label(accent, egui::RichText::new(title).strong());
@@ -433,6 +442,9 @@ fn list_panel(
             let text = egui::RichText::new(row.display.clone());
             let text = if *sel == Some(i) { text.strong() } else { text };
             let resp = ui.selectable_label(*sel == Some(i), text);
+            if scroll_sel && *sel == Some(i) {
+                resp.scroll_to_me(None);
+            }
             if resp.clicked() {
                 *sel = Some(i);
             }
@@ -552,6 +564,42 @@ impl eframe::App for RsgApp {
                     app_id: g.app_id,
                 })
                 .collect();
+            // Arrow keys Up/Down navigate the list that owns the selection;
+            // clicking a row retargets them to that list. Disabled while the
+            // search box has focus so typing isn't hijacked.
+            let mut arrow_scroll = false;
+            if !self.search_focused {
+                let down = root.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                let up = root.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                let delta = match (down, up) {
+                    (true, false) => 1_i64,
+                    (false, true) => -1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    let (count, cur) = if self.nav_picked {
+                        (picked_rows.len(), self.picked_sel)
+                    } else {
+                        (all_rows.len(), self.all_sel)
+                    };
+                    if count > 0 {
+                        let next = match cur {
+                            Some(i) => (i as i64 + delta).clamp(0, count as i64 - 1) as usize,
+                            None => {
+                                if delta > 0 { 0 } else { count - 1 }
+                            }
+                        };
+                        if self.nav_picked {
+                            self.picked_sel = Some(next);
+                        } else {
+                            self.all_sel = Some(next);
+                        }
+                        arrow_scroll = true;
+                    }
+                }
+            }
+            let before_picked = self.picked_sel;
+            let before_all = self.all_sel;
             egui::Panel::bottom("lists")
                 .resizable(true)
                 .default_size(180.0)
@@ -565,6 +613,7 @@ impl eframe::App for RsgApp {
                             PICKED_ORANGE,
                             &mut sel,
                             &mut pending_toggle,
+                        arrow_scroll && self.nav_picked,
                         );
                         self.picked_sel = sel;
                         let mut sel = self.all_sel;
@@ -575,8 +624,17 @@ impl eframe::App for RsgApp {
                             ACCENT,
                             &mut sel,
                             &mut pending_toggle,
+                            arrow_scroll && !self.nav_picked,
                         );
                         self.all_sel = sel;
+                        // Clicking a row retargets arrow-key navigation to
+                        // that list (only user clicks change the selection
+                        // between the capture above and here).
+                        if self.picked_sel.is_some() && self.picked_sel != before_picked {
+                            self.nav_picked = true;
+                        } else if self.all_sel.is_some() && self.all_sel != before_all {
+                            self.nav_picked = false;
+                        }
                         // Selecting a row updates the central cover/name area.
                         if let Some(i) = self.picked_sel {
                             if let Some(row) = picked_rows.get(i) {
@@ -679,7 +737,8 @@ impl eframe::App for RsgApp {
                 .default_size((380.0, 0.0))
                 .show(root.ctx(), |ui| {
                     ui.heading("Steam Roulette");
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("Version {VERSION}"));
+                    ui.label("by SakiSkai");
                     ui.separator();
                     ui.label("A random Steam game launcher.");
                     ui.label(format!("State file: {}", store::db_path().display()));
@@ -831,7 +890,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 700.0])
             .with_min_inner_size([640.0, 480.0])
-            .with_title("Steam Roulette"),
+            .with_title(format!("Steam Roulette {VERSION}")),
         ..Default::default()
     };
     eframe::run_native(
