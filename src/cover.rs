@@ -5,23 +5,30 @@
 //  - Bytes are decoded fully into memory; no Image.FromFile-style file locks.
 //  - Nothing is written to %APPDATA%; the portable rsg_exec.db next to the
 //    exe is the only cache.
+//  - One shared ureq agent per process (TLS/connection reuse), built lazily.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use crate::engine::cover_image_url;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Shared agent: built once, reused across every fetch.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .build()
+            .new_agent()
+    })
+}
+
 /// Returns the raw image bytes for an app's header image.
 /// Best-effort: `None` means "show no cover".
 pub fn fetch_cover_bytes(app_id: i64) -> Option<Vec<u8>> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .new_agent();
-
     let url = cover_image_url(app_id);
-    let bytes = agent
+    let bytes = agent()
         .get(url)
         .call()
         .ok()?

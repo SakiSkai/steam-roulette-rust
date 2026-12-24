@@ -39,19 +39,18 @@ jobs:
           } | ForEach-Object { if ($_ -gt $highest) { $highest = $_ } }
           "tag=v$base.$($highest + 1)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Package artifact
+      - name: Stage artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/rsg_exec.exe dist/
-          Compress-Archive -Path dist/rsg_exec.exe -DestinationPath "dist/rsg_exec-win64-${{ steps.tag.outputs.tag }}.zip"
+          Copy-Item target/release/rsg_exec.exe dist/rsg_exec.exe
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ steps.tag.outputs.tag }}" `
-            "dist/rsg_exec-win64-${{ steps.tag.outputs.tag }}.zip" `
+            "dist/rsg_exec.exe" `
             --target "${{ github.sha }}" `
             --title "${{ steps.tag.outputs.tag }}" `
             --generate-notes

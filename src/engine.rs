@@ -5,7 +5,7 @@
 //  - No Thread.Sleep on the UI thread; cold-start delays happen on background threads.
 //  - Single-pass manifest enumeration (the C# original scanned every appmanifest twice).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -305,6 +305,3 @@ pub fn cover_image_url(app_id: i64) -> String {
     format!("https://steamcdn-a.akamaihd.net/steam/apps/{}/header.jpg", app_id)
 }
 
-// Keep HashMap import used for potential future needs without warnings.
-#[allow(dead_code)]
-fn _unused(_: HashMap<String, String>) {}

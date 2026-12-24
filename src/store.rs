@@ -100,18 +100,27 @@ impl Store {
         ids
     }
 
-    fn save_ids(&self, table: &str, ids: &HashSet<i64>) {
+    fn save_ids(&mut self, table: &str, ids: &HashSet<i64>) {
         // `table` is one of two compile-time constants, never user input.
-        let _ = self.conn.execute(&format!("DELETE FROM {table}"), []);
-        let mut stmt = match self
-            .conn
-            .prepare(&format!("INSERT OR IGNORE INTO {table} (app_id) VALUES (?1)"))
-        {
-            Ok(stmt) => stmt,
-            Err(_) => return,
+        // Atomic rewrite: wrapped in a transaction so a failure mid-save
+        // can never leave the table wiped.
+        let Some(tx) = self.conn.transaction().ok() else {
+            return;
         };
-        for id in ids {
-            let _ = stmt.execute(params![id]);
+        let ok = tx
+            .execute(&format!("DELETE FROM {table}"), [])
+            .and_then(|_| {
+                let mut stmt = tx.prepare(&format!(
+                    "INSERT OR IGNORE INTO {table} (app_id) VALUES (?1)"
+                ))?;
+                ids.iter()
+                    .try_for_each(|id| stmt.execute(params![id]).map(|_| ()))
+            })
+            .is_ok();
+        if ok {
+            let _ = tx.commit();
+        } else {
+            let _ = tx.rollback();
         }
     }
 
@@ -119,7 +128,7 @@ impl Store {
         self.load_ids("picked_games")
     }
 
-    pub fn save_picked(&self, ids: &HashSet<i64>) {
+    pub fn save_picked(&mut self, ids: &HashSet<i64>) {
         self.save_ids("picked_games", ids)
     }
 
@@ -127,7 +136,7 @@ impl Store {
         self.load_ids("excluded_games")
     }
 
-    pub fn save_excluded(&self, ids: &HashSet<i64>) {
+    pub fn save_excluded(&mut self, ids: &HashSet<i64>) {
         self.save_ids("excluded_games", ids)
     }
 

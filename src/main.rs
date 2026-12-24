@@ -61,6 +61,19 @@ fn dark_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
     visuals.widgets.open.bg_fill = CARD_HOVER;
     visuals.hyperlink_color = ACCENT;
+        // Hard-edged UI: square corners on every widget, window, menu and
+        // scrollbar (scrollbars take their rounding from the widget visuals).
+        visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        for w in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            w.corner_radius = egui::CornerRadius::ZERO;
+        }
     visuals
 }
 
@@ -95,7 +108,6 @@ struct RsgApp {
     /// Spin awaiting user confirmation (confirm modal); None when idle.
     confirm_pick: Option<SteamGame>,
     token_active: bool,
-    fetch_cover: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RsgApp {
@@ -121,7 +133,6 @@ impl RsgApp {
             cover_tex: None,
             confirm_pick: None,
             token_active: false,
-            fetch_cover: None,
         };
         app.excluded = app.store.load_excluded();
         app.picked = app.store.load_picked();
@@ -148,6 +159,18 @@ impl RsgApp {
         }
     }
 
+    /// Shows a game's name + cover in the central area (list selection).
+    fn show_app(&mut self, app_id: i64) {
+        if self.cur_app_id == app_id {
+            return;
+        }
+        if let Some(g) = self.games.iter().find(|g| g.app_id == app_id) {
+            self.cur_name = g.name.clone();
+            self.cur_app_id = g.app_id;
+            self.set_cover_request(g.app_id);
+        }
+    }
+
     fn set_cover_request(&mut self, app_id: i64) {
         self.cover_ready.store(false, Ordering::Relaxed);
         self.cover_app_id = Some(app_id);
@@ -159,23 +182,19 @@ impl RsgApp {
             return;
         }
         let ready = self.cover_ready.clone();
-        // Serialise workers: only ever one fetch in flight.
-        if let Some(handle) = self.fetch_cover.take() {
-            let _ = handle.join();
-        }
-        self.fetch_cover = Some(
-            std::thread::Builder::new()
-                .name("cover-fetch".into())
-                .spawn(move || {
-                    // Persist the downloaded bytes into the portable SQLite db
-                    // via a dedicated connection.
-                    if let Some(bytes) = cover::fetch_cover_bytes(app_id) {
-                        store::Store::open().save_image(app_id, &bytes);
-                    }
-                    ready.store(true, Ordering::Relaxed);
-                })
-                .expect("spawn cover thread"),
-        );
+        // Detached worker: never blocks the UI thread (the old join() could
+        // freeze it for up to the HTTP timeout). Superseded workers are
+        // harmless: their DB write is an idempotent cache update, and
+        // take_cover_texture re-reads by the current app id.
+        std::thread::Builder::new()
+            .name("cover-fetch".into())
+            .spawn(move || {
+                if let Some(bytes) = cover::fetch_cover_bytes(app_id) {
+                    store::Store::open().save_image(app_id, &bytes);
+                }
+                ready.store(true, Ordering::Relaxed);
+            })
+            .expect("spawn cover thread");
     }
 
     /// Loads the cover texture for the current request, if the fetch finished.
@@ -241,7 +260,8 @@ impl RsgApp {
             return;
         }
         // Avoid repeating the previous pick when possible.
-        let last_id = self.store.load_panel_state().map(|s| s.app_id);
+        // In-memory last winner (no DB round-trip per spin).
+        let last_id = (self.cur_app_id > 0).then_some(self.cur_app_id);
         let mut idx = rand::random_range(0..pool.len());
         if pool.len() > 1 {
             for _ in 0..8 {
@@ -411,6 +431,17 @@ impl eframe::App for RsgApp {
                             &mut pending_toggle,
                         );
                         self.all_sel = sel;
+                        // Selecting a row updates the central cover/name area.
+                        if let Some(i) = self.picked_sel {
+                            if let Some(row) = picked_rows.get(i) {
+                                self.show_app(row.app_id);
+                            }
+                        }
+                        if let Some(i) = self.all_sel {
+                            if let Some(row) = all_rows.get(i) {
+                                self.show_app(row.app_id);
+                            }
+                        }
                     });
                 });
         }
@@ -479,7 +510,9 @@ impl eframe::App for RsgApp {
                         if paths.is_empty() {
                             ui.label("No Steam library paths have been scanned yet.");
                         } else {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                .show(ui, |ui| {
                                 for p in &paths {
                                     ui.label(p.as_str());
                                 }
@@ -496,8 +529,9 @@ impl eframe::App for RsgApp {
             let pick = self.confirm_pick.clone().expect("checked above");
             let mut do_launch = false;
             let mut do_cancel = false;
-            egui::Modal::new(egui::Id::unique("spin_confirm")).show(root.ctx(), |ui| {
-                ui.vertical_centered(|ui| {
+            let modal_resp =
+                egui::Modal::new(egui::Id::unique("spin_confirm")).show(root.ctx(), |ui| {
+                    ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
                     ui.colored_label(
                         TEXT,
@@ -540,7 +574,8 @@ impl eframe::App for RsgApp {
             });
             if do_launch {
                 self.confirm_spin();
-            } else if do_cancel {
+            } else if do_cancel || modal_resp.should_close() {
+                // Esc / window-close also cancels the pending spin.
                 self.confirm_pick = None;
                 self.status = format!("Launch cancelled — {} was not started.", pick.name);
             }
