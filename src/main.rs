@@ -142,6 +142,8 @@ struct RsgApp {
     need_autoscan: bool,
     show_paths_window: bool,
     show_about: bool,
+    /// True while the "Clear Picked?" confirmation dialog is open.
+    confirm_clear_picked: bool,
     /// Current pick, shown as the big game-name / AppID labels (C# panelGameArea).
     cur_name: String,
     cur_app_id: i64,
@@ -225,6 +227,7 @@ impl RsgApp {
             need_autoscan: true,
             show_paths_window: false,
             show_about: false,
+            confirm_clear_picked: false,
             cur_name: String::new(),
             cur_app_id: 0,
             cover_app_id: None,
@@ -268,6 +271,19 @@ impl RsgApp {
 
     fn persist_picked(&mut self) {
         self.store.save_picked(&self.picked);
+    }
+
+    /// Wipes the picked list (persisted to SQLite) and drops any stale
+    /// list-selection state that pointed into it.
+    fn clear_picked(&mut self) {
+        let n = self.picked.len();
+        self.picked.clear();
+        self.persist_picked();
+        self.picked_sel = None;
+        self.all_sel = None;
+        self.spin_sel_app = None;
+        self.confirm_clear_picked = false;
+        self.status = format!("Cleared {} picked games.", n);
     }
 
     fn restore_last_spin(&mut self) {
@@ -895,8 +911,9 @@ impl eframe::App for RsgApp {
         }
 
         // Keyboard shortcuts: R / F5 re-scan, F1 opens About. Disabled while
-        // the search box has focus so typing isn't hijacked.
-        if !self.search_focused {
+        // the search box has focus (typing isn't hijacked) or while the
+        // "Clear Picked?" confirmation dialog is open.
+        if !self.search_focused && !self.confirm_clear_picked {
             let want_rescan =
                 root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
             let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
@@ -906,6 +923,10 @@ impl eframe::App for RsgApp {
             if want_about {
                 self.show_about = true;
             }
+        }
+        // Esc cancels the clear-confirmation dialog.
+        if self.confirm_clear_picked && root.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_clear_picked = false;
         }
         // A changed search query refilters both lists; the old row selections
         // no longer point at the same games, so drop them.
@@ -938,13 +959,25 @@ impl eframe::App for RsgApp {
         // Menu bar with the status line merged into the same strip.
         egui::Panel::top("menu").show(root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Scan", |ui| {
+                ui.menu_button("Library", |ui| {
                     if ui.button("Re-scan Libraries  (R / F5)").clicked() {
                         self.rescan();
                         ui.close();
                     }
                     if ui.button("Show Library Paths").clicked() {
                         self.show_paths_window = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    let picked_count = self.picked.len();
+                    if ui
+                        .add_enabled(
+                            picked_count > 0,
+                            egui::Button::new(format!("Clear Picked…  ({} games)", picked_count)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_clear_picked = true;
                         ui.close();
                     }
                 });
@@ -1376,25 +1409,120 @@ impl eframe::App for RsgApp {
                 } else {
                     format!("Steam Library Paths ({})", paths.len())
                 };
+                // Status feedback from copy actions inside the window body is
+                // applied after the window closes its borrow of the UI.
+                let mut status_msg: Option<String> = None;
                 egui::Window::new(title)
                     .open(&mut open)
-                    .default_size((420.0, 320.0))
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size((520.0, 340.0))
                     .show(ctx, |ui| {
                         if paths.is_empty() {
                             ui.label("No Steam library paths have been scanned yet.");
                         } else {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    MUTED,
+                                    format!("{} library folders found", paths.len()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Copy all").clicked() {
+                                            ui.ctx().copy_text(paths.join("\n"));
+                                            status_msg = Some(format!(
+                                                "Copied {} library paths",
+                                                paths.len()
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
                             egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
                                 .show(ui, |ui| {
-                                    for p in &paths {
-                                        ui.label(p.as_str());
+                                    for (i, p) in paths.iter().enumerate() {
+                                        // Subtle zebra striping keeps long path
+                                        // lists scannable.
+                                        let fill = if i % 2 == 1 {
+                                            CARD
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        };
+                                        egui::Frame::default()
+                                            .fill(fill)
+                                            .inner_margin(egui::Margin::symmetric(8, 3))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Label::new(
+                                                        egui::RichText::new(p.as_str()).monospace(),
+                                                    ))
+                                                    .on_hover_text(p.as_str());
+                                                    if ui.small_button("Copy").clicked() {
+                                                        ui.ctx().copy_text(p.clone());
+                                                        status_msg = Some(format!("Copied: {}", p));
+                                                    }
+                                                    if std::path::Path::new(p.as_str()).is_dir()
+                                                        && ui.small_button("Open").clicked()
+                                                    {
+                                                        let _ = open::that(p.as_str());
+                                                    }
+                                                });
+                                            });
                                     }
                                 });
                         }
                     });
+                if let Some(msg) = status_msg {
+                    self.status = msg;
+                }
                 self.show_paths_window = open;
+            }
+        }
+
+        // "Clear Picked?" confirmation dialog (Library menu). Esc, the
+        // title-bar X or Cancel dismiss it; only the Clear button wipes the
+        // list. (`open` is written by egui when the X is used, so the
+        // closure signals its own outcomes through separate flags.)
+        if self.confirm_clear_picked {
+            let mut open = true;
+            let mut do_clear = false;
+            let mut cancelled = false;
+            let count = self.picked.len();
+            egui::Window::new("Clear Picked?")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_size((380.0, 0.0))
+                .show(root.ctx(), |ui| {
+                    ui.label(format!(
+                        "Remove all {} picked games from the picked list? This cannot be undone.",
+                        count
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancelled = true;
+                        }
+                        let clear_btn = egui::Button::new(
+                            egui::RichText::new("Clear")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(WHEEL_RED);
+                        if ui.add(clear_btn).clicked() {
+                            do_clear = true;
+                        }
+                    });
+                });
+            if do_clear {
+                self.clear_picked();
+            } else if cancelled || !open {
+                self.confirm_clear_picked = false;
             }
         }
 
