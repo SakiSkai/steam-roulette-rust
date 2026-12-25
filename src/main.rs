@@ -179,6 +179,8 @@ struct RsgApp {
     icons_backfill: Option<mpsc::Receiver<IconMsg>>,
     /// Receiver for the detached cached-icon decode worker; None when idle.
     icons_decode: Option<mpsc::Receiver<IconMsg>>,
+    /// Receiver for the detached hero-backfill worker; None when idle.
+    hero_backfill: Option<mpsc::Receiver<()>>,
     /// Row logos resolved by the icon backfill worker this run.
     icons_resolved: usize,
     /// Live search query filtering both lists (empty = no filtering).
@@ -241,6 +243,7 @@ impl RsgApp {
             row_textures: HashMap::new(),
             placeholder_icon: make_placeholder_texture(&cc.egui_ctx),
             icons_backfill: None,
+            hero_backfill: None,
             icons_decode: None,
             icons_resolved: 0,
             search: String::new(),
@@ -377,6 +380,7 @@ impl RsgApp {
                 self.sort_games();
                 self.spawn_name_backfill();
                 self.spawn_icon_backfill();
+                self.spawn_hero_backfill();
                 self.picked_sel = None;
                 self.all_sel = None;
                 self.status = format!(
@@ -530,10 +534,17 @@ impl RsgApp {
             return;
         }
         let mut seen = HashSet::new();
+        // DB is the source of truth: icons already cached in SQLite are
+        // decoded at startup (spawn_icon_decode) and never re-downloaded.
+        let cached_icons = self.store.icon_ids();
         let ids: Vec<i64> = self
             .games
             .iter()
-            .filter(|g| seen.insert(g.app_id) && !self.row_textures.contains_key(&g.app_id))
+            .filter(|g| {
+                seen.insert(g.app_id)
+                    && !self.row_textures.contains_key(&g.app_id)
+                    && !cached_icons.contains(&g.app_id)
+            })
             .map(|g| g.app_id)
             .collect();
         if ids.is_empty() {
@@ -563,6 +574,53 @@ impl RsgApp {
             .is_ok();
         if spawned {
             self.icons_backfill = Some(rx);
+        }
+    }
+
+    /// Prefetches the library_hero background image for every game into the
+    /// SQLite cache, so showing/spinning a game never needs the network for
+    /// its background later. Non-excluded games are fetched first (they are
+    /// the spin pool the user actually plays); excluded games go last.
+    /// Same throttling rule as the icon worker (~400 ms between requests);
+    /// the worker never sets hero_busy, so on-demand cover fetches keep top
+    /// priority. Guard: never respawns while a worker is still running.
+    fn spawn_hero_backfill(&mut self) {
+        if self.hero_backfill.is_some() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut ids: Vec<i64> = Vec::new();
+        // Two passes: spin-pool games first, excluded ones last.
+        for excluded_pass in [false, true] {
+            for g in &self.games {
+                if self.excluded.contains(&g.app_id) == excluded_pass && seen.insert(g.app_id) {
+                    ids.push(g.app_id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("hero-backfill".into())
+            .spawn(move || {
+                let store = store::Store::open();
+                for id in ids {
+                    // Cache hits are skipped; fresh fetches use the same
+                    // idempotent upsert the on-demand cover worker uses.
+                    if store.load_hero(id).is_none()
+                        && let Some(bytes) = cover::fetch_hero_bytes(id)
+                    {
+                        store.save_hero(id, &bytes);
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                let _ = tx.send(());
+            })
+            .is_ok();
+        if spawned {
+            self.hero_backfill = Some(rx);
         }
     }
 
@@ -822,6 +880,15 @@ impl eframe::App for RsgApp {
             let got_names = self.drain_names();
             let got_icons = self.drain_icons(root.ctx());
             let got_version = self.drain_version(root.ctx());
+            // Clear the hero-backfill slot once its worker finishes so a
+            // later re-scan can respawn it.
+            if self
+                .hero_backfill
+                .as_ref()
+                .is_some_and(|rx| matches!(rx.try_recv(), Ok(()) | Err(TryRecvError::Disconnected)))
+            {
+                self.hero_backfill = None;
+            }
             if got_names || got_icons || got_version {
                 root.ctx().request_repaint();
             }

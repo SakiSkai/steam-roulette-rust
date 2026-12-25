@@ -262,6 +262,13 @@ impl Store {
             params![app_id, bytes],
         );
     }
+
+    /// App ids that already have a cached row icon in the DB. Cheap
+    /// existence probe (no BLOBs) so the startup backfill never re-downloads
+    /// icons the database already holds.
+    pub fn icon_ids(&self) -> HashSet<i64> {
+        self.load_ids("app_icons")
+    }
 }
 
 /// The database file lives next to the running .exe — the app's portable home.
