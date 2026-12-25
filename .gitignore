@@ -17,3 +17,6 @@ Thumbs.db
 /dist/
 # Agent planning notes (local only)
 .pi/plan/
+
+# UI drafts (local only)
+/drafts/
