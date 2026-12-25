@@ -4,12 +4,19 @@ A random Steam-game launcher for Windows, written in Rust with [egui](https://gi
 
 Scans your Steam libraries, lets you spin a random game from your collection, and launches it through Steam.
 
+![Steam Roulette](docs/screenshot.png)
+
 ## Features
 
 - **Auto-scan on launch** — finds Steam installations via the Windows registry and enumerates owned apps from `appmanifest_*.acf` files in every library.
 - **Roulette wheel spin** — a compact casino-style roulette wheel sits centred at the bottom of the stage, with the game's cover art, name and AppID shown at the top like a classic library display: click the wheel (or the SPIN button) to spin it for 2 seconds with a decelerating ease-out; the winning pocket lights up under the top pointer.
 - **Picked history** — a left panel of recently spun games (★-tagged); games in the recent window are filtered out of the spin pool so you don't immediately re-roll the same title.
-- **Launch button** — the spin never launches a game by itself: once the wheel stops, the greyed-out button at the bottom-right arms as LAUNCH; clicking it starts the selected game via `steam://run/<appid>`.
+- **Launch button** — the spin never launches a game by itself: once the wheel stops, the button at the bottom-right arms as LAUNCH; clicking it starts the selected game via `steam://run/<appid>`. It also acts on any game selected in the lists: picking another game while idle re-parks the wheel on that game's pocket, and LAUNCH then starts that game directly.
+- **Double-click to launch** — double-click any row in the Picked or All Games list to launch that game immediately.
+- **Hero background** — the selected game's Steam `library_hero` art renders behind the central stage, fitted to the window at its original aspect ratio with the name and AppID below it.
+- **Fetch Images toggle** — a menu-bar switch (default on) that stops *all* image downloads the moment it is flipped off — in-flight backfill workers halt on their next request — and resumes them when flipped back on. Name lookups are unaffected.
+- **Single-instance guard** — launching a second copy pops a native Windows prompt instead of running twice and corrupting the SQLite cache; the first instance keeps working.
+- **Delete Database** — Library menu → *Delete Database* wipes every table in place (with a confirmation dialog) without touching the executable.
 - **Selection memory** — the last game selected before closing is remembered and re-highlighted on the next launch.
 - **Right-click to exclude** — right-click any game in the list to exclude/include it from spins. Exclusions are persisted to disk.
 - **Live search** — a search box in the toolbar filters both the Picked and All Games lists as you type (Esc clears it).
@@ -44,6 +51,8 @@ Copy the exe + db to a USB stick or another PC and your state travels with it.
 | `picked_games(app_id)` | Spin history |
 | `excluded_games(app_id)` | Right-click exclusions |
 | `preferences(key, value)` | Last spun game and other settings |
+| `app_icons(app_id, data)` | Cached row-logo JPEGs |
+| `game_names(app_id, name)` | Official Steam names resolved by the backfill worker |
 
 ## Releases
 

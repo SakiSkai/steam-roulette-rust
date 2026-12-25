@@ -67,6 +67,13 @@ const RECENT_WINDOW: usize = 5;
 /// Number of coloured segments on the prize-wheel roulette.
 const WHEEL_SEGS: usize = 16;
 
+/// Stable wheel pocket for a game: pockets carry no labels, so the mapping is
+/// just `app_id % WHEEL_SEGS` — deterministic, and lets the wheel visibly
+/// react to list selection (the pocket parks under the top pointer).
+fn pick_seg(app_id: i64) -> usize {
+    app_id.rem_euclid(WHEEL_SEGS as i64) as usize
+}
+
 fn dark_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals.panel_fill = BG;
     visuals.window_fill = BG;
@@ -144,6 +151,10 @@ struct RsgApp {
     show_about: bool,
     /// True while the "Clear Picked?" confirmation dialog is open.
     confirm_clear_picked: bool,
+    /// True while the "Delete Database?" confirmation dialog is open.
+    confirm_delete_db: bool,
+    /// Master switch for network image fetching (menu-bar toggle; defaults on).
+    fetch_images: bool,
     /// Current pick, shown as the big game-name / AppID labels (C# panelGameArea).
     cur_name: String,
     cur_app_id: i64,
@@ -152,19 +163,24 @@ struct RsgApp {
     /// True while a cover/hero fetch is in flight; the icon backfill worker
     /// yields the network until it clears (cover images load first).
     hero_busy: Arc<AtomicBool>,
+    /// Shared off-switch polled by every download worker: toggling Fetch
+    /// Images off stops in-flight backfills on their next iteration, so the
+    /// toggle disables ALL image-related network traffic.
+    fetch_gate: Arc<AtomicBool>,
     cover_tex: Option<egui::TextureHandle>,
-    /// Source aspect ratio (width / height) of the current cover art —
-    /// used to size the image widget exactly, so nothing is stretched.
-    cover_aspect: f32,
+    /// app_id the current cover texture belongs to (0 = none loaded).
+    cover_tex_app: i64,
     /// Spin awaiting user confirmation (confirm modal); None when idle.
     confirm_pick: Option<SteamGame>,
     /// Some while the 2-second wheel spin animation is running.
     spin_start: Option<std::time::Instant>,
-    /// Total wheel rotation (radians) at which the winner's segment lands
-    /// under the top pointer; held at rest after the spin settles.
+    /// Total wheel rotation (radians) added by the active spin animation.
     spin_final_angle: f32,
-    /// Segment index (0..WHEEL_SEGS) the winner lands on.
-    spin_winner_seg: usize,
+    /// Persistent rest angle of the wheel (radians), bounded to [0, TAU).
+    wheel_rest: f32,
+    /// In-flight selection nudge: (from, to, start) of a 0.45 s ease-out
+    /// rotation that parks the selected game's pocket under the pointer.
+    wheel_anim: Option<(f32, f32, std::time::Instant)>,
     token_active: bool,
     /// Cached official names fetched from Steam (app_id -> name), overrides placeholders.
     name_cache: HashMap<i64, String>,
@@ -228,17 +244,21 @@ impl RsgApp {
             show_paths_window: false,
             show_about: false,
             confirm_clear_picked: false,
+            confirm_delete_db: false,
+            fetch_images: true,
             cur_name: String::new(),
             cur_app_id: 0,
             cover_app_id: None,
             cover_ready: Arc::new(AtomicBool::new(false)),
             hero_busy: Arc::new(AtomicBool::new(false)),
+            fetch_gate: Arc::new(AtomicBool::new(true)),
             cover_tex: None,
-            cover_aspect: 3840.0 / 1250.0, // library_hero.jpg default (~3.07:1)
+            cover_tex_app: 0,
             confirm_pick: None,
             spin_start: None,
             spin_final_angle: 0.0,
-            spin_winner_seg: 0,
+            wheel_rest: 0.0,
+            wheel_anim: None,
             token_active: false,
             name_cache: HashMap::new(),
             names_backfill: None,
@@ -286,6 +306,56 @@ impl RsgApp {
         self.status = format!("Cleared {} picked games.", n);
     }
 
+    /// Empties every database table in place (DELETE + VACUUM) and resets all
+    /// in-memory state derived from it, then re-scans: the app returns to a
+    /// pristine first-run state without a restart. (Deleting the .db file
+    /// itself is unsafe on Windows while SQLite keeps handles open.)
+    fn delete_database(&mut self) {
+        self.store.wipe();
+        self.picked.clear();
+        self.excluded.clear();
+        self.recent.clear();
+        self.name_cache.clear();
+        self.row_textures.clear();
+        self.picked_sel = None;
+        self.all_sel = None;
+        self.spin_sel_app = None;
+        self.pending_sel_app = None;
+        self.cur_name = String::new();
+        self.cur_app_id = 0;
+        self.wheel_rest = 0.0;
+        self.wheel_anim = None;
+        self.cover_app_id = None;
+        self.cover_tex = None;
+        self.cover_tex_app = 0;
+        self.token_active = false;
+        self.names_resolved = 0;
+        self.icons_resolved = 0;
+        self.confirm_delete_db = false;
+        self.rescan();
+        self.status = "Database deleted - all data reset.".into();
+    }
+
+    /// Reacts to a Fetch Images toggle flip: switching it on restarts the
+    /// background backfill workers and retries the currently shown cover.
+    fn on_fetch_images_changed(&mut self) {
+        // Open the gate before respawning workers; close it (and drop the
+        // receiver slots so a later toggle-on respawns them) when off.
+        self.fetch_gate.store(self.fetch_images, Ordering::Relaxed);
+        if self.fetch_images {
+            self.spawn_icon_backfill();
+            self.spawn_hero_backfill();
+            if self.cur_app_id > 0 {
+                self.set_cover_request(self.cur_app_id);
+            }
+            self.status = "Fetch Images: on - background backfill restarted.".into();
+        } else {
+            self.icons_backfill = None;
+            self.hero_backfill = None;
+            self.status = "Fetch Images: off - all image downloads stopped.".into();
+        }
+    }
+
     fn restore_last_spin(&mut self) {
         if let Some(state) = self.store.load_panel_state()
             && state.app_id > 0
@@ -307,6 +377,29 @@ impl RsgApp {
             self.cur_name = g.name.clone();
             self.cur_app_id = g.app_id;
             self.set_cover_request(g.app_id);
+            self.park_wheel_on(app_id);
+        }
+    }
+
+    /// Rotates the wheel so the selected game's pocket rests under the top
+    /// pointer. Pockets carry no labels; `app_id % WHEEL_SEGS` just gives
+    /// every game a stable pocket so the wheel visibly reacts to selection.
+    fn park_wheel_on(&mut self, app_id: i64) {
+        if self.spin_start.is_some() {
+            return;
+        }
+        let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
+        let target = -((pick_seg(app_id)) as f32) * seg;
+        // Shortest angular path from the current rest angle.
+        let mut d = (target - self.wheel_rest).rem_euclid(std::f32::consts::TAU);
+        if d > std::f32::consts::PI {
+            d -= std::f32::consts::TAU;
+        }
+        let from = self.wheel_rest;
+        let to = from + d;
+        self.wheel_rest = to;
+        if (to - from).abs() > f32::EPSILON {
+            self.wheel_anim = Some((from, to, std::time::Instant::now()));
         }
     }
 
@@ -320,8 +413,14 @@ impl RsgApp {
             self.cover_ready.store(true, Ordering::Relaxed);
             return;
         }
+        // Fetch Images is off: don't touch the network. Cached art above
+        // still shows; the stage keeps its "no cover" state otherwise.
+        if !self.fetch_images {
+            return;
+        }
         let ready = self.cover_ready.clone();
         let hero_busy = self.hero_busy.clone();
+        let fetch_gate = self.fetch_gate.clone();
         // Detached worker: never blocks the UI thread (the old join() could
         // freeze it for up to the HTTP timeout). Superseded workers are
         // harmless: their DB write is an idempotent cache update, and
@@ -330,16 +429,25 @@ impl RsgApp {
         std::thread::Builder::new()
             .name("cover-fetch".into())
             .spawn(move || {
-                if let Some(bytes) = cover::fetch_hero_bytes(app_id) {
+                // Gate check: a Fetch Images toggle-off skips the network
+                // entirely, even if the thread was spawned moments ago.
+                if fetch_gate.load(Ordering::Relaxed)
+                    && let Some(bytes) = cover::fetch_hero_bytes(app_id)
+                {
                     store::Store::open().save_hero(app_id, &bytes);
+                    ready.store(true, Ordering::Relaxed);
                 }
                 hero_busy.store(false, Ordering::Relaxed);
-                ready.store(true, Ordering::Relaxed);
             })
             .expect("spawn cover thread");
     }
 
-    /// Loads the cover texture for the current request, if the fetch finished.
+    /// Synchronously picks up the finished hero texture for the current
+    /// request. Called at the TOP of every frame, before anything is
+    /// painted, so the frame that first observes a completed fetch is also
+    /// the frame that paints it. (Picking it up AFTER the frame was
+    /// painted left an on-demand renderer frozen on the pre-texture frame
+    /// until the next unrelated interaction forced a repaint.)
     fn take_cover_texture(&mut self, ctx: &egui::Context) {
         if !self.token_active || !self.cover_ready.load(Ordering::Relaxed) {
             return;
@@ -347,20 +455,36 @@ impl RsgApp {
         let Some(app_id) = self.cover_app_id else {
             return;
         };
+        if self.cover_tex_app == app_id && self.cover_tex.is_some() {
+            // Already holding this game's texture; nothing to swap.
+            self.token_active = false;
+            return;
+        }
         let Some(bytes) = self.store.load_hero(app_id) else {
             return;
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
-            return;
-        };
-        let rgba = img.to_rgba8();
-        let col = egui::ColorImage::from_rgba_unmultiplied(
-            [rgba.width() as usize, rgba.height() as usize],
-            rgba.as_raw(),
-        );
-        self.cover_aspect = (rgba.width() as f32 / rgba.height().max(1) as f32).max(0.01);
-        self.cover_tex = Some(ctx.load_texture("cover", col, egui::TextureOptions::LINEAR));
-        self.token_active = false;
+        match image::load_from_memory(&bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let col = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                self.cover_tex = Some(ctx.load_texture("cover", col, egui::TextureOptions::LINEAR));
+                self.cover_tex_app = app_id;
+                self.token_active = false;
+                // Belt and braces: force one more frame so the swapped
+                // texture is definitely presented even if this frame's
+                // paint already ran without it.
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                // Corrupt/unknown cache entry: surface it instead of
+                // silently showing a blank stage.
+                self.status = format!("Cover for app {app_id} failed to decode: {e}");
+                self.token_active = false;
+            }
+        }
     }
 
     /// Keeps the game list alphabetical (case-insensitive), matching the C#
@@ -546,7 +670,7 @@ impl RsgApp {
     /// a cover/hero fetch is in flight. Guard: never respawns while a worker
     /// is still running (receiver is Some).
     fn spawn_icon_backfill(&mut self) {
-        if self.icons_backfill.is_some() {
+        if !self.fetch_images || self.icons_backfill.is_some() {
             return;
         }
         let mut seen = HashSet::new();
@@ -568,10 +692,15 @@ impl RsgApp {
         }
         let (tx, rx) = mpsc::channel::<IconMsg>();
         let hero_busy = self.hero_busy.clone();
+        let fetch_gate = self.fetch_gate.clone();
         let spawned = std::thread::Builder::new()
             .name("icon-backfill".into())
             .spawn(move || {
                 for id in ids {
+                    // Fetch Images toggled off: stop downloading entirely.
+                    if !fetch_gate.load(Ordering::Relaxed) {
+                        break;
+                    }
                     // Lowest priority: yield the network while a cover/hero
                     // fetch is in flight so background art always loads first.
                     let mut waited = 0;
@@ -601,7 +730,7 @@ impl RsgApp {
     /// the worker never sets hero_busy, so on-demand cover fetches keep top
     /// priority. Guard: never respawns while a worker is still running.
     fn spawn_hero_backfill(&mut self) {
-        if self.hero_backfill.is_some() {
+        if !self.fetch_images || self.hero_backfill.is_some() {
             return;
         }
         let mut seen = HashSet::new();
@@ -618,11 +747,16 @@ impl RsgApp {
             return;
         }
         let (tx, rx) = mpsc::channel::<()>();
+        let fetch_gate = self.fetch_gate.clone();
         let spawned = std::thread::Builder::new()
             .name("hero-backfill".into())
             .spawn(move || {
                 let store = store::Store::open();
                 for id in ids {
+                    // Fetch Images toggled off: stop downloading entirely.
+                    if !fetch_gate.load(Ordering::Relaxed) {
+                        break;
+                    }
                     // Cache hits are skipped; fresh fetches use the same
                     // idempotent upsert the on-demand cover worker uses.
                     if store.load_hero(id).is_none()
@@ -737,11 +871,12 @@ impl RsgApp {
         self.set_cover_request(pick.app_id);
         self.status = "Spinning the wheel...".into();
         // Precompute where the wheel comes to rest: six full turns plus the
-        // offset that centers the winner's segment under the top pointer.
-        let w = rand::random_range(0..WHEEL_SEGS);
+        // offset that centers the winner's own pocket (app_id % WHEEL_SEGS —
+        // the same mapping the glow highlight uses) under the top pointer.
+        let w = pick_seg(pick.app_id);
         let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
-        self.spin_winner_seg = w;
-        self.spin_final_angle = std::f32::consts::TAU * 6.0 - w as f32 * seg;
+        self.spin_final_angle = std::f32::consts::TAU * 6.0
+            + (-(w as f32) * seg - self.wheel_rest).rem_euclid(std::f32::consts::TAU);
         // The winner waits here until the animation settles (2 s); the LAUNCH
         // button arms only once the wheel stops (see the settle logic in ui()).
         self.confirm_pick = Some(pick);
@@ -775,6 +910,15 @@ impl RsgApp {
             }
         }
     }
+
+    /// Double-clicking a row in either list launches that game directly.
+    fn launch_row(&mut self, hit: Option<(i64, String)>) {
+        let Some((app_id, name)) = hit else { return };
+        match engine::launch_game(app_id) {
+            Ok(()) => self.status = format!("Launching {}...", name),
+            Err(e) => self.status = format!("Failed to launch {}. Is Steam running? ({e})", name),
+        }
+    }
 }
 /// Decode the embedded placeholder logo once into a GPU texture.
 fn make_placeholder_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -789,9 +933,102 @@ fn make_placeholder_texture(ctx: &egui::Context) -> egui::TextureHandle {
     ctx.load_texture("icon_placeholder", col, egui::TextureOptions::LINEAR)
 }
 
+/// Fancy on/off switch: a coloured label plus a square track with a sliding
+/// knob. Returns true only on the frame the user flips the switch.
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
+    let mut flipped = false;
+    ui.horizontal(|ui| {
+        ui.colored_label(if *on { TEXT } else { MUTED }, label);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(44.0, 20.0), egui::Sense::click());
+        let hovered = response.hovered();
+        let border = if *on {
+            if hovered { ACCENT } else { ACCENT_DIM }
+        } else if hovered {
+            egui::Color32::from_gray(150)
+        } else {
+            egui::Color32::from_gray(95)
+        };
+        let knob_col = if *on {
+            ACCENT
+        } else {
+            egui::Color32::from_gray(120)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, BG);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        // Sliding square knob: hard left when off, hard right when on.
+        let knob_w = 18.0;
+        let knob_x = if *on {
+            rect.right() - knob_w - 1.0
+        } else {
+            rect.left() + 1.0
+        };
+        let knob = egui::Rect::from_min_size(
+            egui::pos2(knob_x, rect.top() + 1.0),
+            egui::vec2(knob_w, rect.height() - 2.0),
+        );
+        painter.rect_filled(knob, egui::CornerRadius::ZERO, knob_col);
+        response
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *on = !*on;
+            flipped = true;
+        }
+    });
+    flipped
+}
+
 // Eight genuinely distinct inputs (title, data, colour, two pieces of mutable
 // selection state, two texture sources, scroll flag) for one egui panel helper;
 // bundling them into a struct would only move the same eight fields around.
+/// Trims `text` so it renders within `max_w` points, appending an ellipsis
+/// when shortened. List rows use `ui.horizontal(...)`, where labels default
+/// to `TextWrapMode::Extend` (no wrap, no truncation) — long game titles
+/// would otherwise spill out of the row and underneath the scrollbar. The
+/// full title is still shown on the main window for the selected game.
+fn trim_to_width(ctx: &egui::Context, text: &str, max_w: f32) -> String {
+    if max_w <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let font_id = ctx
+        .global_style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_default();
+    let width_of = |s: &str| {
+        ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font_id.clone(), egui::Color32::WHITE))
+            .size()
+            .x
+    };
+    if width_of(text) <= max_w {
+        return text.to_string();
+    }
+    // Longest prefix (in chars) whose rendered width still leaves room
+    // for the ellipsis. Binary search keeps this O(log n) layouts/row.
+    let budget = (max_w - width_of("…")).max(0.0);
+    let mut lo = 0usize;
+    let mut hi = text.chars().count();
+    while lo < hi {
+        let mid = (lo + hi + 1).div_ceil(2);
+        let prefix: String = text.chars().take(mid).collect();
+        if width_of(&prefix) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = text.chars().take(lo).collect();
+    out.push('…');
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list_panel(
     ui: &mut egui::Ui,
@@ -803,7 +1040,8 @@ fn list_panel(
     textures: &HashMap<i64, egui::TextureHandle>,
     placeholder: &egui::TextureHandle,
     scroll_sel: bool,
-) {
+) -> Option<(i64, String)> {
+    let mut dbl: Option<(i64, String)> = None;
     ui.horizontal(|ui| {
         ui.colored_label(accent, egui::RichText::new(title).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -848,6 +1086,9 @@ fn list_panel(
                 if resp.clicked() {
                     *sel = Some(i);
                 }
+                if resp.double_clicked() {
+                    dbl = Some((row.app_id, row.display.clone()));
+                }
                 if resp.secondary_clicked() {
                     *pending = Some(row.app_id);
                 }
@@ -861,7 +1102,12 @@ fn list_panel(
                             egui::Image::from_texture(tex).max_size(egui::vec2(44.0, ROW_H - 6.0)),
                         );
                         ui.add_space(6.0);
-                        let text = egui::RichText::new(row.display.clone());
+                        // Trim long titles to the row width so they never
+                        // spill out and overlap the scrollbar (labels in a
+                        // horizontal layout default to Extend, not truncate).
+                        let avail = ui.available_width();
+                        let display = trim_to_width(ui.ctx(), &row.display, avail);
+                        let text = egui::RichText::new(display);
                         // Unresolved placeholder names ("AppID 362890", empty,
                         // mojibake) and user-excluded entries stand out in red
                         // bold until the backfill replaces them / unexclusion.
@@ -879,6 +1125,7 @@ fn list_panel(
                 });
             }
         });
+    dbl
 }
 
 impl eframe::App for RsgApp {
@@ -888,6 +1135,10 @@ impl eframe::App for RsgApp {
             self.need_autoscan = false;
             self.rescan();
         }
+        // Background-image pickup runs BEFORE anything is painted (see
+        // take_cover_texture): a finished fetch must be visible on the very
+        // next frame, not only after the next interaction.
+        self.take_cover_texture(root.ctx());
         // Pull live backfill results (names + row icons), but at most every
         // 400 ms: the full UI re-render is the expensive part, so batch
         // arrivals instead of repainting once per message.
@@ -911,9 +1162,9 @@ impl eframe::App for RsgApp {
         }
 
         // Keyboard shortcuts: R / F5 re-scan, F1 opens About. Disabled while
-        // the search box has focus (typing isn't hijacked) or while the
-        // "Clear Picked?" confirmation dialog is open.
-        if !self.search_focused && !self.confirm_clear_picked {
+        // the search box has focus (typing isn't hijacked) or while a
+        // confirmation dialog is open.
+        if !self.search_focused && !self.confirm_clear_picked && !self.confirm_delete_db {
             let want_rescan =
                 root.input(|i| i.key_pressed(egui::Key::R) || i.key_pressed(egui::Key::F5));
             let want_about = root.input(|i| i.key_pressed(egui::Key::F1));
@@ -924,9 +1175,12 @@ impl eframe::App for RsgApp {
                 self.show_about = true;
             }
         }
-        // Esc cancels the clear-confirmation dialog.
+        // Esc cancels the confirmation dialogs.
         if self.confirm_clear_picked && root.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.confirm_clear_picked = false;
+        }
+        if self.confirm_delete_db && root.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_delete_db = false;
         }
         // A changed search query refilters both lists; the old row selections
         // no longer point at the same games, so drop them.
@@ -945,6 +1199,10 @@ impl eframe::App for RsgApp {
         if let Some(start) = self.spin_start {
             if start.elapsed().as_secs_f32() >= 2.0 {
                 self.spin_start = None;
+                // Rest the wheel on the winner's pocket; keep the angle
+                // bounded so follow-up spins and selection nudges stay smooth.
+                self.wheel_rest =
+                    (self.wheel_rest + self.spin_final_angle).rem_euclid(std::f32::consts::TAU);
                 if let Some(pick) = self.confirm_pick.clone() {
                     self.picked.insert(pick.app_id);
                     self.persist_picked();
@@ -954,6 +1212,12 @@ impl eframe::App for RsgApp {
             } else {
                 root.ctx().request_repaint();
             }
+        }
+        // Keep frames coming while a cover/hero fetch is in flight: without
+        // this, an idle window never repaints and finished background art
+        // would stay invisible until the user happened to interact.
+        if self.hero_busy.load(Ordering::Relaxed) || self.wheel_anim.is_some() {
+            root.ctx().request_repaint();
         }
 
         // Menu bar with the status line merged into the same strip.
@@ -978,6 +1242,11 @@ impl eframe::App for RsgApp {
                         .clicked()
                     {
                         self.confirm_clear_picked = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Delete Database…").clicked() {
+                        self.confirm_delete_db = true;
                         ui.close();
                     }
                 });
@@ -1006,6 +1275,13 @@ impl eframe::App for RsgApp {
                     ui.colored_label(MUTED, format!("· icons: {}", self.icons_resolved));
                 }
                 ui.colored_label(MUTED, self.status.as_str());
+                // Fetch Images on/off switch pinned to the far right of the
+                // menu strip (the empty area beside the window controls).
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.fetch_images, "Fetch Images") {
+                        self.on_fetch_images_changed();
+                    }
+                });
             });
         });
 
@@ -1138,7 +1414,7 @@ impl eframe::App for RsgApp {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             let mut sel = self.picked_sel;
-                            list_panel(
+                            let dbl_picked = list_panel(
                                 ui,
                                 "Picked",
                                 &picked_rows,
@@ -1149,12 +1425,13 @@ impl eframe::App for RsgApp {
                                 &self.placeholder_icon,
                                 (arrow_scroll || spin_scroll) && self.nav_picked,
                             );
+                            self.launch_row(dbl_picked);
                             self.picked_sel = sel;
                         },
                     );
                     ui.separator();
                     let mut sel = self.all_sel;
-                    list_panel(
+                    let dbl_all = list_panel(
                         ui,
                         "All Games",
                         &all_rows,
@@ -1165,6 +1442,7 @@ impl eframe::App for RsgApp {
                         &self.placeholder_icon,
                         (arrow_scroll || spin_scroll) && !self.nav_picked,
                     );
+                    self.launch_row(dbl_all);
                     self.all_sel = sel;
                     // Clicking a row retargets arrow-key navigation to
                     // that list (only user clicks change the selection
@@ -1215,23 +1493,38 @@ impl eframe::App for RsgApp {
         //     the SPIN/LAUNCH button pinned bottom-right.
         egui::CentralPanel::default().show(root, |ui| {
             let panel = ui.max_rect();
-            // Top block: cover fitted to its true aspect ratio, then the game
-            // name + AppID beneath, anchored to the top like the old stage.
+            // Hero banner: the game's library_hero art pinned to the top of
+            // the stage, resized to fit with minimal padding. The source
+            // aspect ratio is preserved — never cropped, never distorted.
+            let mut banner_h = 0.0;
+            if let Some(tex) = &self.cover_tex {
+                // Fit-to-window at the ORIGINAL aspect ratio: width-fit
+                // normally, height-capped (and centred) on short windows.
+                // Never cropped, never stretched, top-anchored; the game
+                // name/AppID text is allocated directly below it.
+                const PAD: f32 = 4.0;
+                let aspect = tex.aspect_ratio().max(0.01);
+                let max_w = panel.width() - 2.0 * PAD;
+                let max_h = panel.height() - 2.0 * PAD;
+                let mut w = max_w;
+                let mut h = w / aspect;
+                if h > max_h {
+                    h = max_h;
+                    w = h * aspect;
+                }
+                banner_h = h;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(panel.center().x - w / 2.0, panel.top() + PAD),
+                    egui::vec2(w, h),
+                );
+                // Explicit full-texture UV rect (0..1 on both axes).
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+            }
+            // Top block: game name + AppID, directly below the banner.
             ui.vertical_centered(|ui| {
-                ui.add_space(6.0);
-                if let Some(tex) = &self.cover_tex {
-                    let aspect = self.cover_aspect.max(0.01);
-                    let max_w = (panel.width() - 16.0).max(40.0);
-                    let max_h = (panel.height() - 420.0).clamp(60.0, 300.0);
-                    let mut size = egui::vec2(max_w, max_w / aspect);
-                    if size.y > max_h {
-                        size = egui::vec2(max_h * aspect, max_h);
-                    }
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
-                            .max_size(size),
-                    );
-                } else {
+                ui.add_space(banner_h + 8.0);
+                if self.cover_tex.is_none() {
                     ui.add_space(48.0);
                     ui.colored_label(MUTED, "No cover yet — SPIN to fetch one.");
                 }
@@ -1262,25 +1555,38 @@ impl eframe::App for RsgApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let seg = std::f32::consts::TAU / WHEEL_SEGS as f32;
-            // Segment 0 is top-centered at rest; a settled spin parks the
-            // winner's segment under the top pointer instead.
+            // Segment 0 is top-centered at wheel_rest = 0; the rest angle is
+            // driven by the selected game (see park_wheel_on / spin()).
             let base = -std::f32::consts::FRAC_PI_2 - seg * 0.5;
-            // Current rotation: cubic ease-out over 2 s while spinning; at rest
-            // the winner stays parked under the pointer.
+            // Current rotation: cubic ease-out while spinning (2 s) or while a
+            // selection nudge runs (0.45 s); at rest the wheel sits on its
+            // persistent rest angle, which tracks the selected game's pocket.
             let angle = match self.spin_start {
                 Some(start) => {
                     let t = (start.elapsed().as_secs_f32() / 2.0).min(1.0);
-                    self.spin_final_angle * (1.0 - (1.0 - t).powi(3))
+                    self.wheel_rest + self.spin_final_angle * (1.0 - (1.0 - t).powi(3))
                 }
-                None => {
-                    if self.confirm_pick.is_some() {
-                        self.spin_final_angle
-                    } else {
-                        0.0
+                None => match self.wheel_anim {
+                    Some((from, to, start)) => {
+                        let t = (start.elapsed().as_secs_f32() / 0.45).min(1.0);
+                        if t >= 1.0 {
+                            self.wheel_anim = None;
+                            to
+                        } else {
+                            from + (to - from) * (1.0 - (1.0 - t).powi(3))
+                        }
                     }
-                }
+                    None => self.wheel_rest,
+                },
             };
-            let settled = self.confirm_pick.is_some() && self.spin_start.is_none();
+            // The selected game's pocket glows while the wheel is at rest; a
+            // spin parks the winner's own pocket under the pointer, so the
+            // glow always marks the game the LAUNCH button will start.
+            let sel_seg = if self.spin_start.is_none() && self.cur_app_id > 0 {
+                Some(pick_seg(self.cur_app_id))
+            } else {
+                None
+            };
             // Drop shadow + dark brass rim band behind the pockets.
             ui.painter().circle_filled(
                 center + egui::vec2(0.0, 5.0),
@@ -1289,7 +1595,7 @@ impl eframe::App for RsgApp {
             );
             ui.painter().circle_filled(center, radius + 11.0, BRASS);
             // Pockets: alternating roulette red / near-black, gold fret lines;
-            // the winner pocket glows bright red with a gold outline once settled.
+            // the selected game's pocket glows bright red with a gold outline.
             for i in 0..WHEEL_SEGS {
                 let a0 = base + i as f32 * seg + angle;
                 let mut pts = Vec::with_capacity(7);
@@ -1298,7 +1604,7 @@ impl eframe::App for RsgApp {
                     let a = a0 + seg * (k as f32 / 5.0);
                     pts.push(center + egui::vec2(a.cos(), a.sin()) * radius);
                 }
-                let is_winner = settled && i == self.spin_winner_seg;
+                let is_winner = sel_seg == Some(i);
                 let fill = if is_winner {
                     WHEEL_RED_HI
                 } else if i % 2 == 0 {
@@ -1348,7 +1654,7 @@ impl eframe::App for RsgApp {
                 .circle_stroke(center, hub_r, egui::Stroke::new(1.5, GOLD));
             let hub_text = if self.spin_start.is_some() {
                 "Spinning…"
-            } else if settled {
+            } else if self.cur_app_id > 0 {
                 "READY"
             } else {
                 "CLICK TO SPIN"
@@ -1360,11 +1666,12 @@ impl eframe::App for RsgApp {
                 egui::FontId::proportional(14.0),
                 TEXT,
             );
-            // SPIN / LAUNCH button, pinned bottom-right: SPIN while idle,
-            // greyed while spinning, arms as LAUNCH once the wheel settles.
+            // SPIN / LAUNCH button, pinned bottom-right: SPIN while idle with
+            // no selection, greyed while spinning, LAUNCH whenever a game is
+            // selected — the spin winner or any pick from either list.
             let (label, armed) = if self.spin_start.is_some() {
                 ("SPINNING…", false)
-            } else if settled {
+            } else if self.cur_app_id > 0 {
                 ("LAUNCH", true)
             } else {
                 ("SPIN", true)
@@ -1388,19 +1695,32 @@ impl eframe::App for RsgApp {
                 egui::pos2(panel.right() - 200.0, panel.bottom() - 52.0),
                 egui::vec2(180.0, 40.0),
             );
-            if ui.put(btn_rect, btn).clicked() {
-                if settled {
+            if ui.put(btn_rect, btn).clicked() && self.spin_start.is_none() {
+                // A settled spin arms confirm_spin (marks the winner as
+                // Picked); any other selection just launches that game.
+                let armed_winner = self
+                    .confirm_pick
+                    .as_ref()
+                    .is_some_and(|p| p.app_id == self.cur_app_id);
+                if armed_winner {
                     self.confirm_spin();
-                } else if self.spin_start.is_none() {
+                } else if self.cur_app_id > 0 {
+                    self.launch_row(Some((self.cur_app_id, self.cur_name.clone())));
+                } else {
                     self.spin();
                 }
             }
         });
 
-        // Cover pickup + "Show Library Paths" window (C# MessageBox equivalent).
+        // Cover pickup + "Show Library Paths" window. The popup is
+        // compact by design: it auto-fits its content (no dead space),
+        // and everything inside is drawn at 125% of the base body font
+        // size ("relative scaling" — sizes derive from the style, not
+        // hardcoded points).
         {
             let ctx = root.ctx();
-            self.take_cover_texture(ctx);
+            // (Cover pickup moved to the top of ui() — it must run before
+            // the frame is painted.)
             if self.show_paths_window {
                 let mut open = true;
                 let paths = self.library_paths.clone();
@@ -1409,38 +1729,36 @@ impl eframe::App for RsgApp {
                 } else {
                     format!("Steam Library Paths ({})", paths.len())
                 };
-                // Status feedback from copy actions inside the window body is
-                // applied after the window closes its borrow of the UI.
-                let mut status_msg: Option<String> = None;
                 egui::Window::new(title)
                     .open(&mut open)
                     .collapsible(false)
-                    .resizable(true)
-                    .default_size((520.0, 340.0))
+                    .resizable(false)
+                    .default_width(650.0)
                     .show(ctx, |ui| {
+                        const SCALE: f32 = 1.25;
+                        let base = ctx
+                            .global_style()
+                            .text_styles
+                            .get(&egui::TextStyle::Body)
+                            .map(|f| f.size)
+                            .unwrap_or(13.0);
+                        let sz = base * SCALE;
+                        let row_pad = egui::Margin::symmetric(10, (3.0 * SCALE).round() as i8);
                         if paths.is_empty() {
-                            ui.label("No Steam library paths have been scanned yet.");
+                            ui.colored_label(
+                                MUTED,
+                                egui::RichText::new(
+                                    "No Steam library paths have been scanned yet.",
+                                )
+                                .size(sz),
+                            );
                         } else {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    MUTED,
-                                    format!("{} library folders found", paths.len()),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Copy all").clicked() {
-                                            ui.ctx().copy_text(paths.join("\n"));
-                                            status_msg = Some(format!(
-                                                "Copied {} library paths",
-                                                paths.len()
-                                            ));
-                                        }
-                                    },
-                                );
-                            });
-                            ui.separator();
+                            // Cap the visible rows so a huge library can't
+                            // make the popup taller than the screen.
+                            const MAX_ROWS: f32 = 14.0;
+                            let row_h = sz * 1.4 + 8.0;
                             egui::ScrollArea::vertical()
+                                .max_height(row_h * MAX_ROWS)
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
@@ -1455,19 +1773,22 @@ impl eframe::App for RsgApp {
                                         };
                                         egui::Frame::default()
                                             .fill(fill)
-                                            .inner_margin(egui::Margin::symmetric(8, 3))
+                                            .inner_margin(row_pad)
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.add(egui::Label::new(
-                                                        egui::RichText::new(p.as_str()).monospace(),
+                                                        egui::RichText::new(p.as_str())
+                                                            .monospace()
+                                                            .size(sz),
                                                     ))
                                                     .on_hover_text(p.as_str());
-                                                    if ui.small_button("Copy").clicked() {
-                                                        ui.ctx().copy_text(p.clone());
-                                                        status_msg = Some(format!("Copied: {}", p));
-                                                    }
                                                     if std::path::Path::new(p.as_str()).is_dir()
-                                                        && ui.small_button("Open").clicked()
+                                                        && ui
+                                                            .add(egui::Button::new(
+                                                                egui::RichText::new("Open")
+                                                                    .size(sz),
+                                                            ))
+                                                            .clicked()
                                                     {
                                                         let _ = open::that(p.as_str());
                                                     }
@@ -1477,9 +1798,6 @@ impl eframe::App for RsgApp {
                                 });
                         }
                     });
-                if let Some(msg) = status_msg {
-                    self.status = msg;
-                }
                 self.show_paths_window = open;
             }
         }
@@ -1523,6 +1841,49 @@ impl eframe::App for RsgApp {
                 self.clear_picked();
             } else if cancelled || !open {
                 self.confirm_clear_picked = false;
+            }
+        }
+
+        if self.confirm_delete_db {
+            let mut open = true;
+            let mut do_delete = false;
+            let mut cancelled = false;
+            egui::Window::new("Delete Database?")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_size((430.0, 0.0))
+                .show(root.ctx(), |ui| {
+                    ui.label("This erases ALL stored data:");
+                    ui.label("•  cached hero backgrounds and row icons");
+                    ui.label("•  resolved official game names");
+                    ui.label("•  picked history and right-click exclusions");
+                    ui.label("•  saved preferences and last-spin state");
+                    ui.add_space(6.0);
+                    ui.label(
+                        "The app re-scans your Steam libraries afterwards, so this is a safe \
+                         reset — the caches simply rebuild over time.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancelled = true;
+                        }
+                        let del_btn = egui::Button::new(
+                            egui::RichText::new("Delete Database")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(WHEEL_RED);
+                        if ui.add(del_btn).clicked() {
+                            do_delete = true;
+                        }
+                    });
+                });
+            if do_delete {
+                self.delete_database();
+            } else if cancelled || !open {
+                self.confirm_delete_db = false;
             }
         }
 
@@ -1632,6 +1993,67 @@ fn tags_for(excluded: &HashSet<i64>, recent: &VecDeque<i64>, app_id: i64) -> Str
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: *const std::ffi::c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn MessageBoxW(
+        hwnd: *const std::ffi::c_void,
+        lp_text: *const u16,
+        lp_caption: *const u16,
+        utype: u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const std::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *const std::ffi::c_void;
+    fn GetLastError() -> u32;
+}
+
+/// Ensures only one copy of the app runs at a time via a session-local
+/// named mutex. Returns true when this process is the first instance;
+/// if another copy is already running, it prompts the user with a native
+/// message box and returns false so `main` can exit cleanly. This avoids
+/// two processes contending on the SQLite file (SQLITE_BUSY) and running
+/// duplicate image-fetch backfills against the Steam API.
+fn acquire_single_instance() -> bool {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICON_INFORMATION: u32 = 0x0000_0040;
+    let name: Vec<u16> = "Local\\SteamRouletteRust-SingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let err = GetLastError();
+        // Fail open: if the guard itself errors out for an unexpected
+        // reason, let the process run rather than lock the user out.
+        if handle.is_null() && err != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if err != ERROR_ALREADY_EXISTS {
+            // We created the mutex; keep the handle alive for the
+            // process lifetime (never CloseHandle) so it dies with us.
+            return true;
+        }
+        let text: Vec<u16> = "Steam Roulette is already running.\n\nPlease use the existing window instead of opening a second copy."
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let caption: Vec<u16> = "Steam Roulette"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        MessageBoxW(
+            std::ptr::null(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICON_INFORMATION,
+        );
+        false
+    }
 }
 
 /// Puts the process into per-monitor-v2 DPI awareness up front so
@@ -1658,6 +2080,9 @@ fn primary_monitor_size() -> (f32, f32) {
 
 fn main() -> eframe::Result {
     set_dpi_awareness();
+    if !acquire_single_instance() {
+        return Ok(());
+    }
     let (screen_w, screen_h) = primary_monitor_size();
     // Fit-to-screen: the window always occupies ~50% of the primary
     // monitor (constraining dimension), while the logical layout stays a

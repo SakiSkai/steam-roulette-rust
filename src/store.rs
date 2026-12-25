@@ -269,6 +269,23 @@ impl Store {
     pub fn icon_ids(&self) -> HashSet<i64> {
         self.load_ids("app_icons")
     }
+
+    /// Deletes ALL stored data: every table is emptied and the file is
+    /// compacted in place (VACUUM), which is safe even while background
+    /// worker threads hold their own connections to the same database —
+    /// they simply see the emptied tables afterwards.
+    pub fn wipe(&self) {
+        let _ = self.conn.execute_batch(
+            "DELETE FROM images;
+             DELETE FROM hero_images;
+             DELETE FROM picked_games;
+             DELETE FROM excluded_games;
+             DELETE FROM game_names;
+             DELETE FROM app_icons;
+             DELETE FROM preferences;
+             VACUUM;",
+        );
+    }
 }
 
 /// The database file lives next to the running .exe — the app's portable home.
